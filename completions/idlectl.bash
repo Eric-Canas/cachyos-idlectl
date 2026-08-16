@@ -71,7 +71,7 @@ _idlectl() {
 				esac
 			done
 			case "$leasecmd" in
-				acquire) COMPREPLY=($(compgen -W '--ttl --why --help' -- "$cur")) ;;
+				acquire) COMPREPLY=($(compgen -W '--ttl --why --detach --help' -- "$cur")) ;;
 				# The ids of leases actually held, straight from the daemon. Falls back
 				# to nothing when it is not running, which is the correct answer: no
 				# daemon means no leases.

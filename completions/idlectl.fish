@@ -55,6 +55,8 @@ complete -c idlectl -n "__fish_seen_subcommand_from acquire" -l ttl -x \
 	-d "Time to live, e.g. 30m or 6h"
 complete -c idlectl -n "__fish_seen_subcommand_from acquire" -l why -x \
 	-d "Reason, shown by lease list"
+complete -c idlectl -n "__fish_seen_subcommand_from acquire" -l detach \
+	-d "Return at once, leave the lease with the daemon (needs --ttl)"
 
 # The ids actually held, from the daemon. Silent when it is not running, which is the
 # correct answer: no daemon means no leases.

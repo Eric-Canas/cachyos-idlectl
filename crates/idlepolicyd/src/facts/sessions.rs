@@ -29,6 +29,45 @@ fn session_age(opened_usec: u64, now: SystemTime) -> String {
         .map_or_else(|_| "age unknown".to_owned(), ago)
 }
 
+/// The pids inside a session's scope, named, or `None` when the cgroup cannot be read.
+///
+/// [FACT-10] made the *age* of a remote session reportable so that a session-scope veto is
+/// recognisable rather than looking like a broken detector. This is the step after it: the
+/// age says what shape you are looking at, the pids say what to do about it — and here that
+/// matters more than usual, because `loginctl terminate-session` is a silent no-op on an
+/// abandoned scope and killing these is the only thing that closes it.
+///
+/// Every number is printed with the name of what is running under it, for the reason
+/// [FACT-13b] spells out one mechanism over: a bare pid reads as an instruction, and the
+/// obvious next step lands on a bystander when the number has been recycled. A name beside
+/// it is what lets a person check before they act.
+fn session_pids(id: &str, uid: u32) -> Option<String> {
+    // The path logind gives a session scope. Read directly rather than asked for over the
+    // bus: it is one file, and the session's own object does not offer the list.
+    let path =
+        format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/session-{id}.scope/cgroup.procs");
+    let body = std::fs::read_to_string(path).ok()?;
+    let pids: Vec<u32> = body.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    if pids.is_empty() {
+        return None;
+    }
+    // A cap, because this string goes into one line of `doctor`. A session with fifty
+    // processes is a session somebody will go and look at anyway.
+    const SHOWN: usize = 8;
+    let mut named: Vec<String> = pids
+        .iter()
+        .take(SHOWN)
+        .map(|pid| match crate::proc::comm_of(*pid) {
+            Some(comm) => format!("{pid} ({comm})"),
+            None => format!("{pid} (gone)"),
+        })
+        .collect();
+    if pids.len() > SHOWN {
+        named.push(format!("+{} more", pids.len() - SHOWN));
+    }
+    Some(named.join(" "))
+}
+
 /// [FACT-8]: true iff logind reports at least one open **user** session that is remote.
 ///
 /// Two independent signals are accepted, because neither is reliable alone. logind's own
@@ -39,6 +78,13 @@ fn session_age(opened_usec: u64, now: SystemTime) -> String {
 /// The class filter is not cosmetic. `greeter`, `lock-screen`, `background` and `manager`
 /// sessions all exist on an ordinary desktop and none of them is somebody working; only
 /// `user` sessions count.
+///
+/// Neither is the **state** filter. [FACT-8] says *open*, and a session logind reports as
+/// `closing` is not: its PAM session has closed, its scope is `abandoned`, and what is left
+/// is processes with nobody behind them. Counting that as presence is how a machine stops
+/// being able to rest for the remainder of a boot — measured at 36h47m, with the policy
+/// engine re-evaluating four and a half thousand times and answering `never` every time.
+/// Work that legitimately outlives its shell is what a lease is for, and a lease expires.
 pub async fn remote(ctx: &Context<'_>) -> Reading {
     let manager = match LogindManagerProxy::new(ctx.bus).await {
         Ok(m) => m,
@@ -87,6 +133,18 @@ pub async fn remote(ctx: &Context<'_>) -> Reading {
             continue;
         }
 
+        // ⚠️ `State`, never `Active`: an abandoned session answers `Active=yes` and only
+        // `State` says `closing`. Read after the class filter so the common rejection costs
+        // one property instead of two.
+        let state = match session.state().await {
+            Ok(s) => s,
+            Err(err) if is_gone(&err) => continue,
+            Err(err) => return Reading::doubt(format!("cannot read state of {id}: {err}")),
+        };
+        if state == "closing" {
+            continue;
+        }
+
         let remote_flag = session.remote().await.unwrap_or(false);
         let service = session.service().await.unwrap_or_default();
         let kind = session.type_().await.unwrap_or_default();
@@ -104,8 +162,12 @@ pub async fn remote(ctx: &Context<'_>) -> Reading {
             Ok(usec) => session_age(usec, SystemTime::now()),
             Err(_) => "age unknown".to_owned(),
         };
+        let pids = session_pids(&id, uid).map_or_else(
+            || String::from(", pids unreadable"),
+            |p| format!(", pids {p}"),
+        );
         found.push(format!(
-            "{id} ({user}, uid {uid}, {}, opened {age})",
+            "{id} ({user}, uid {uid}, {}, opened {age}{pids})",
             if service.is_empty() { &kind } else { &service }
         ));
     }

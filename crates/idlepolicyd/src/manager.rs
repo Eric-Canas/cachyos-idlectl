@@ -161,11 +161,13 @@ impl Manager {
 
     /// Which detectors work here and which capabilities are absent.
     ///
-    /// Returns the text and whether everything is in order, so the client can set its exit
-    /// status without parsing prose. [OBS-4] fixes the rule: non-zero if **any**
-    /// configuration fault, **any** indeterminate fact, or **any** standing hazard is
-    /// present — three conditions, not one.
-    async fn doctor(&self) -> zbus::fdo::Result<(String, bool)> {
+    /// Returns the text and a severity, so the client can set its exit status without
+    /// parsing prose: 0 nothing to report, 1 standing hazards or configuration warnings,
+    /// 2 something broken. [OBS-4]'s rule is kept — all three of a configuration fault, an
+    /// indeterminate fact and a standing hazard still exit non-zero — and what is added is
+    /// which kind, because a policy that uses ceilings has hazards permanently and a
+    /// two-valued verdict therefore never returns 0 on a healthy machine.
+    async fn doctor(&self) -> zbus::fdo::Result<(String, u32)> {
         let engine = self.engine.lock().await;
         Ok(crate::report::doctor(&engine).await)
     }
@@ -442,6 +444,72 @@ impl Manager {
         Ok(OwnedFd::from(fd))
     }
 
+    /// Take a lease with no descriptor holding it up.
+    ///
+    /// For work whose driver is not a process of this machine: a job conducted over the
+    /// network has no local command to hang a lease's life on, and the alternative the
+    /// attached form documents — background the client and stop it when the work is done —
+    /// is what leaves orphans behind.
+    ///
+    /// The trade is explicit. Nothing here can notice that the caller died, so the TTL is the
+    /// only bound left: it must be stated, and it is capped well below the attached maximum.
+    /// Released by `ReleaseLease`, by name, exactly like any other.
+    ///
+    /// polkit: io.github.ericcanas.Idlectl1.lease
+    async fn acquire_detached_lease(
+        &self,
+        who: &str,
+        why: &str,
+        ttl_usec: u64,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let sender = sender_of(&header)?;
+        polkit::check(&self.bus, &sender, polkit::ACTION_LEASE).await?;
+        let uid = polkit::caller_uid(&self.bus, &sender)
+            .await
+            .unwrap_or(u32::MAX);
+
+        let ttl = std::time::Duration::from_micros(ttl_usec);
+        let now = crate::clock::now();
+
+        let mut engine = self.engine.lock().await;
+        engine
+            .leases
+            .acquire_detached(who, why, uid, ttl, now)
+            .map_err(|refusal| zbus::fdo::Error::InvalidArgs(refusal.to_string()))?;
+        info!(
+            lease = who,
+            uid,
+            why,
+            ttl_s = ttl.as_secs(),
+            "detached lease acquired"
+        );
+
+        // No watcher thread, because there is nothing to watch. The wake still matters: the
+        // loop has to arm a timer for the expiry, which is now the only thing that can end
+        // this lease on its own.
+        let _ = engine.wake.try_send("detached lease acquired");
+        Ok(())
+    }
+
+    /// Which policy blocks are holding `action` right now, by name.
+    ///
+    /// The list `Explain` renders as `held by`, offered as data. It exists because the
+    /// question "is anything keeping this machine awake?" was being answered by commands that
+    /// could only see their own mechanism: a client with no leases held would print
+    /// "no leases held" while a fact held poweroff at `never`, and that reads as a verdict on
+    /// the machine rather than on leases.
+    ///
+    /// Not polkit-checked: seeing what holds a machine awake is diagnosis. Returns an empty
+    /// list for an unknown action name and for a daemon that has not evaluated yet.
+    async fn holding(&self, action: &str) -> Vec<String> {
+        let Some(action) = Action::ALL.into_iter().find(|a| a.name() == action) else {
+            return Vec::new();
+        };
+        let engine = self.engine.lock().await;
+        crate::report::holding(&engine, action)
+    }
+
     /// Release a lease early. Not polkit-checked beyond the lease action itself: releasing
     /// only ever permits the machine to sleep, which the schedule was going to do anyway.
     async fn release_lease(
@@ -473,7 +541,7 @@ impl Manager {
             .leases
             .iter()
             .map(|l| {
-                let state = l.holder.state();
+                let state = l.holder_state();
                 (
                     l.who.clone(),
                     l.why.clone(),

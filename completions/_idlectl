@@ -94,6 +94,7 @@ _idlectl() {
 									_arguments \
 										'--ttl[time to live, e.g. 30m or 6h]:duration:' \
 										'--why[reason, shown by lease list]:reason:' \
+										'--detach[return at once and leave the lease with the daemon; needs --ttl]' \
 										'1:identifier:' \
 										'*::command:_command_names -e'
 									;;

@@ -123,6 +123,15 @@ pub trait LogindSession {
     #[zbus(property)]
     fn active(&self) -> zbus::Result<bool>;
 
+    /// `opening`, `online`, `active` or `closing`.
+    ///
+    /// ⚠️ Not interchangeable with `Active`, and that is the whole reason this property is
+    /// here. Measured: a session whose PAM session has closed and whose scope logind reports
+    /// as `abandoned` still answers `Active=yes`; only `State` says `closing`. Reaching for
+    /// the obvious property would have been a silent no-op.
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<String>;
+
     /// When the session started, in microseconds since the Unix epoch.
     ///
     /// Reported by `doctor` per [FACT-10]: a process detached with `setsid` from a remote

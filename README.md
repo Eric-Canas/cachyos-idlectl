@@ -271,18 +271,36 @@ diagnostic and never an identity, so it is always printed with what it currently
 | `pid 3878 (idlectl)` | That process took the lease and is still running. `ps --ppid 3878` finds the work it wrapped. |
 | `pid 3878 (gone)` | It has exited, yet the lease stands — so a child inherited the descriptor. The number is no longer somebody to talk to. |
 | `pid 3878 (recycled)` | That pid is live but belongs to a **different** process now. Deliberately unnamed: killing it would hit a bystander. |
+| `detached` | Taken with `--detach`: there never was a holding process. Not `gone` — that word reports a lease outliving its caller, and this is the contract. |
 | `pid unknown` | The bus did not answer for the caller's connection. |
+
+With no command after `--`, `lease acquire` waits in the foreground holding the descriptor — and it
+**stops waiting the moment its own lease stops existing**, exiting non-zero and saying whether the
+TTL expired or the daemon stopped answering. Standing there afterwards protects nothing and keeps a
+login session open, which is a veto of its own.
+
+For work that is **not a process of this machine** — a job driven over the network, where there is no
+local command to hold the lease — take it detached:
+
+```console
+$ idlectl lease acquire render --ttl 2h --why "batch from the workstation" --detach
+lease render held, detached, for up to 7200s. Release it with `idlectl lease release render`.
+```
+
+Nothing can then notice that the caller died, so the TTL is the only bound left: it must be stated,
+and it is capped at `4h` rather than the full day.
 
 Two things worth knowing before you hold one over SSH:
 
-- **Do not detach it with `nohup setsid`.** The process stays inside the login session's scope, so
-  the session never closes, `remote_session` stays true, and the machine will not sleep again for the
-  rest of the boot. That is [FACT-10] working as intended — and the session age `doctor` prints is
-  how you recognise it. To hold a lease outside the session:
-  `systemd-run --user --unit=mylease idlectl lease acquire job --ttl 1h -- sleep 3600`.
+- **Do not detach it with `nohup setsid`.** The process stays inside the login session's scope, and
+  while that session is alive `remote_session` stays true. A session whose PAM session has *closed*
+  no longer counts — that is [FACT-8], and it is the answer to a machine that once stayed awake
+  36 h 47 min this way — but a live one does, correctly. Use `--detach`, or hold the lease outside
+  the session: `systemd-run --user --unit=mylease --collect idlectl lease acquire job --ttl 1h -- sleep 3600`.
 - **Restarting the daemon releases every lease**, because the lease *is* a descriptor held against
-  it. The client stays alive believing it is protecting the machine. If you must restart
-  `idlepolicyd`, restart it first and take the lease afterwards.
+  it. Since 0.7.0 a waiting `lease acquire` notices and exits rather than believing it is still
+  protecting the machine. If you must restart `idlepolicyd`, restart it first and take the lease
+  afterwards.
 
 ---
 

@@ -40,6 +40,15 @@ pub const MAX_TTL: Duration = Duration::from_secs(86_400);
 /// The default when a caller asks for none.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(3600);
 
+/// The longest TTL a **detached** lease may ask for.
+///
+/// Four hours, not [`MAX_TTL`]'s day. A detached lease is bounded by nothing else: there is
+/// no descriptor whose closure ends it, so a caller that dies without releasing holds the
+/// machine awake for the whole of it. A day of that is an incident; an evening is a
+/// nuisance. Deliberately not configurable — the bound exists precisely for the case where
+/// nobody is left to have configured anything.
+pub const MAX_DETACHED_TTL: Duration = Duration::from_secs(14_400);
+
 /// The longest `who` and `why` strings accepted.
 ///
 /// These are echoed into the journal and into `idlectl lease list`. A caller that sends a
@@ -80,6 +89,11 @@ pub enum HolderState {
     Gone,
     /// That pid is alive but is a *different* process. Says so instead of naming it.
     Recycled,
+    /// The lease was taken detached: it never had a holding process, so there is no pid to
+    /// resolve and nothing to have gone. Distinct from [`HolderState::Gone`] on purpose —
+    /// `gone` reports a fault (a lease outliving the process that asked for it), and a
+    /// detached lease outliving its caller is what was requested.
+    Detached,
 }
 
 impl HolderState {
@@ -92,6 +106,7 @@ impl HolderState {
             HolderState::Alive(_) => "alive",
             HolderState::Gone => "gone",
             HolderState::Recycled => "recycled",
+            HolderState::Detached => "detached",
         }
     }
 
@@ -158,7 +173,12 @@ pub struct Lease {
     pub expires: BootInstant,
     /// The read end of the pipe whose write end the holder has. Readable-at-EOF means the
     /// holder is gone. Never read for data — only for its end-of-file.
-    watch: OwnedFd,
+    ///
+    /// `None` for a detached lease, which has no holder to watch.
+    watch: Option<OwnedFd>,
+    /// Taken with no holding descriptor. Its only bounds are its TTL and an explicit
+    /// release.
+    detached: bool,
 }
 
 impl Lease {
@@ -171,17 +191,42 @@ impl Lease {
     /// * `Ok(n)` — the holder wrote something. Not a protocol this daemon defines, but a
     ///   live holder all the same, so the lease stands.
     fn released(&self) -> bool {
+        let Some(watch) = &self.watch else {
+            // A detached lease has nothing to watch. Only its TTL or an explicit release
+            // ends it, and that is the whole cost of the form: stated here rather than
+            // discovered at four in the morning.
+            return false;
+        };
         let mut scratch = [0u8; 1];
-        matches!(rustix::io::read(&self.watch, &mut scratch), Ok(0))
+        matches!(rustix::io::read(watch, &mut scratch), Ok(0))
+    }
+
+    /// What this lease's holder means now — including "there was never one".
+    ///
+    /// A detached lease must not be reported as `gone`: [FACT-13b] gives that word the
+    /// meaning "the lease outlived the process that took it, so a child inherited the
+    /// descriptor", which is an eyebrow-raiser. Here it is the contract.
+    #[must_use]
+    pub fn holder_state(&self) -> HolderState {
+        if self.detached {
+            HolderState::Detached
+        } else {
+            self.holder.state()
+        }
     }
 }
 
 /// Why a lease request was refused.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     EmptyId,
     TooLong(&'static str),
     TtlTooLong,
+    /// A detached lease asked for longer than [`MAX_DETACHED_TTL`].
+    DetachedTtlTooLong,
+    /// A detached lease asked for no TTL at all. The default exists for a lease somebody is
+    /// holding; an unattended one with an implicit expiry is the failure mode itself.
+    DetachedTtlRequired,
     AlreadyHeld,
 }
 
@@ -192,6 +237,14 @@ impl std::fmt::Display for Refusal {
             Refusal::TooLong(field) => write!(f, "{field} is longer than {MAX_TEXT} bytes"),
             Refusal::TtlTooLong => {
                 write!(f, "ttl is longer than the {}s maximum", MAX_TTL.as_secs())
+            }
+            Refusal::DetachedTtlTooLong => write!(
+                f,
+                "a detached lease may not ask for longer than {}s",
+                MAX_DETACHED_TTL.as_secs()
+            ),
+            Refusal::DetachedTtlRequired => {
+                f.write_str("a detached lease must state its ttl explicitly")
             }
             // Not an error a caller should work around by picking another id: two jobs
             // that both call themselves "backup" are a naming problem, and silently
@@ -229,22 +282,8 @@ impl Table {
         ttl: Duration,
         now: BootInstant,
     ) -> Result<(OwnedFd, OwnedFd), Refusal> {
-        let who = who.trim();
-        if who.is_empty() {
-            return Err(Refusal::EmptyId);
-        }
-        if who.len() > MAX_TEXT {
-            return Err(Refusal::TooLong("who"));
-        }
-        if why.len() > MAX_TEXT {
-            return Err(Refusal::TooLong("why"));
-        }
-        if ttl > MAX_TTL {
-            return Err(Refusal::TtlTooLong);
-        }
-        if self.leases.contains_key(who) {
-            return Err(Refusal::AlreadyHeld);
-        }
+        let who = self.admit(who, why, ttl, MAX_TTL, Refusal::TtlTooLong)?;
+        let who = who.as_str();
 
         let ttl = if ttl.is_zero() { DEFAULT_TTL } else { ttl };
         let (read, write) = rustix::pipe::pipe_with(
@@ -273,10 +312,79 @@ impl Table {
                 // Saturating: an expiry that cannot be represented becomes the end of
                 // time, which the TTL bound above has already made unreachable.
                 expires: now.checked_add(ttl).unwrap_or(now),
-                watch: read,
+                watch: Some(read),
+                detached: false,
             },
         );
         Ok((write, watch_dup))
+    }
+
+    /// Everything both lease forms refuse, in one place. Returns the trimmed identifier.
+    fn admit(
+        &self,
+        who: &str,
+        why: &str,
+        ttl: Duration,
+        max: Duration,
+        too_long: Refusal,
+    ) -> Result<String, Refusal> {
+        let who = who.trim();
+        if who.is_empty() {
+            return Err(Refusal::EmptyId);
+        }
+        if who.len() > MAX_TEXT {
+            return Err(Refusal::TooLong("who"));
+        }
+        if why.len() > MAX_TEXT {
+            return Err(Refusal::TooLong("why"));
+        }
+        if ttl > max {
+            return Err(too_long);
+        }
+        if self.leases.contains_key(who) {
+            return Err(Refusal::AlreadyHeld);
+        }
+        Ok(who.to_owned())
+    }
+
+    /// Takes a lease with **no holding descriptor**.
+    ///
+    /// For work whose driver is not a process of this machine at all — a job conducted over
+    /// the network, where there is no local command to hang the lease's life on and the
+    /// documented alternative, backgrounding the client, is what leaves orphans behind.
+    ///
+    /// What it gives up is stated rather than hidden: nothing here can notice that the
+    /// caller died. The TTL is the only bound left, which is why it must be explicit and why
+    /// it is capped at [`MAX_DETACHED_TTL`] rather than [`MAX_TTL`].
+    pub fn acquire_detached(
+        &mut self,
+        who: &str,
+        why: &str,
+        uid: u32,
+        ttl: Duration,
+        now: BootInstant,
+    ) -> Result<(), Refusal> {
+        // Checked before `admit`, because zero would otherwise pass the maximum test and
+        // then silently become the default an hour later.
+        if ttl.is_zero() {
+            return Err(Refusal::DetachedTtlRequired);
+        }
+        let who = self.admit(who, why, ttl, MAX_DETACHED_TTL, Refusal::DetachedTtlTooLong)?;
+
+        self.leases.insert(
+            who.clone(),
+            Lease {
+                who,
+                why: why.chars().take(MAX_TEXT).collect(),
+                uid,
+                holder: Holder::default(),
+                acquired: now,
+                expires: now.checked_add(ttl).unwrap_or(now),
+                watch: None,
+                detached: true,
+            },
+        );
+        Ok(())
     }
 
     /// Blocks until the holder of `watch` closes its end, then returns.
@@ -376,6 +484,87 @@ mod tests {
     use super::*;
 
     const T0: BootInstant = BootInstant::from_secs(1_000);
+
+    #[test]
+    fn a_detached_lease_has_no_holder_to_lose_and_survives_a_reap() {
+        // The property the attached form cannot give: nothing here is watching a
+        // descriptor, so nothing can decide the holder went away. [ADR-050].
+        let mut table = Table::default();
+        table
+            .acquire_detached("remote-job", "driven from elsewhere", 1000, HOUR, T0)
+            .expect("accepted");
+        assert!(
+            table.reap(T0).is_empty(),
+            "a detached lease has no handle to close"
+        );
+
+        let lease = table.iter().next().expect("held");
+        assert_eq!(
+            lease.holder_state().wire(),
+            "detached",
+            "never `gone`: [FACT-13b] gives that word the meaning `a child inherited the \
+             descriptor`, which is a fault report, and this is the contract"
+        );
+    }
+
+    #[test]
+    fn a_detached_lease_still_expires_on_its_ttl() {
+        // Its TTL is the ONLY thing that can end it on its own. If this stopped working the
+        // form would be exactly the orphan it exists to remove.
+        let mut table = Table::default();
+        table
+            .acquire_detached("remote-job", "", 1000, HOUR, T0)
+            .expect("accepted");
+        let dropped = table.reap(T0.checked_add(HOUR).unwrap());
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].1, "ttl expired");
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn a_detached_lease_must_state_its_ttl() {
+        // Zero means "take the default" for an attached lease, whose holder is watching it.
+        // Detached, it would mean an hour nobody chose.
+        let mut table = Table::default();
+        assert_eq!(
+            table.acquire_detached("remote-job", "", 1000, Duration::ZERO, T0),
+            Err(Refusal::DetachedTtlRequired)
+        );
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn a_detached_lease_is_capped_below_the_attached_maximum() {
+        // A day of a machine held awake by nothing is an incident; an evening is a nuisance.
+        let mut table = Table::default();
+        assert_eq!(
+            table.acquire_detached("remote-job", "", 1000, MAX_TTL, T0),
+            Err(Refusal::DetachedTtlTooLong)
+        );
+        assert!(
+            MAX_DETACHED_TTL < MAX_TTL,
+            "the whole point is that it is stricter"
+        );
+        table
+            .acquire_detached("remote-job", "", 1000, MAX_DETACHED_TTL, T0)
+            .expect("its own maximum is accepted");
+    }
+
+    #[test]
+    fn the_two_forms_share_one_namespace() {
+        // Otherwise `lease list` could show two rows called the same thing, and `release`
+        // would end whichever the map happened to hold.
+        let mut table = Table::default();
+        let (_handle, _watch) = table
+            .acquire("job", "", 1000, None, HOUR, T0)
+            .expect("accepted");
+        assert_eq!(
+            table.acquire_detached("job", "", 1000, HOUR, T0),
+            Err(Refusal::AlreadyHeld)
+        );
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     #[test]
     fn a_lease_is_released_when_its_handle_is_dropped() {

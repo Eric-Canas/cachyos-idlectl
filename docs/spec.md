@@ -530,11 +530,36 @@ settle window.
 session and whose type or service indicates a remote login. UNAVAILABLE if no session manager is
 present.
 
+**Open excludes a session that is closing.** A session whose PAM session has already closed — the
+state `closing`, whose scope the service manager reports as `abandoned` — MUST NOT make this fact
+TRUE. Processes remain; nobody is behind them. *(Measured: a client run in the foreground over SSH
+outlived its own connection — without a TTY there is no `SIGHUP` — and kept the session scope open.
+The fact stayed TRUE and `poweroff` stayed at `never` for **36 h 47 min**, with the engine
+re-evaluating **4 490 times** and answering `never` all 4 490. The journal names the instant nobody
+was there: `pam_unix(sshd:session): session closed`, followed by `Session N logged out. Waiting for
+processes to exit.`)*
+
+⚠️ **The state, not the activity flag.** An implementation MUST read the session's state and MUST
+NOT decide this from an `Active`-style property. *(Measured on the same shape: an abandoned session
+reports `Active=yes` while its state is `closing`. Reaching for the obvious property changes
+nothing and looks fixed.)*
+
+Work that legitimately outlives the shell that started it is what §5.3.4's lease is for, and a
+lease expires.
+
 **[FACT-9]** A caller MAY request that its **own** session be excluded from this fact, but the
 exclusion MUST be opt-in per request and MUST NOT be the default. *(Measured: a relay that opens
 a session to ask the machine to rest would otherwise veto its own request. Every other caller —
 the internal timer, or a human at a terminal — must count their own session, so the machine never
 sleeps out from underneath the person driving it.)*
+
+**[FACT-10b]** `doctor` SHOULD report the processes inside each reported remote session's scope,
+each named. *(The age says what shape is being looked at; this says what to do about it, and here
+that gap is unusually wide: terminating such a session through the session manager's own verb is a
+silent no-op on an abandoned scope, so ending those processes is the only thing that closes it.
+Every number MUST be printed with the name of what is running under it, for the reason [FACT-13b]
+gives one mechanism over — a bare pid reads as an instruction, and the obvious next step lands on a
+bystander when the number has been recycled.)*
 
 **[FACT-10]** `doctor` SHOULD report the age of each remote session. *(Measured: a process
 detached with `setsid`/`nohup` from a remote shell stays inside the session scope, so the session
@@ -580,6 +605,20 @@ objection where a decision may not — but only if it pays for it. An unqualifie
 lease reads as an instruction, and the obvious next step, killing it, would land on a bystander.
 Hence the start time: it never changes while a process lives, so the pair names one process for the
 life of the boot, and the two dishonest answers become reportable states instead of confident text.
+
+**[FACT-13c] — a lease may be taken with nothing holding it up, and must say so.**
+An implementation MAY offer a **detached** lease: one with no holder handle, ended only by its TTL
+or by an explicit release. It exists for work whose driver is not a process of the machine at all —
+a job conducted over the network has no local command to hang a lease's life on, and the usual
+advice to background the client is what produces the orphan of [FACT-8]. Nothing in [FACT-13]
+requires a handle; a handle is a guarantee an implementation may give on top of it, and this form
+gives it up deliberately.
+
+Because it does, three things are REQUIRED of it. Its TTL MUST be stated explicitly — a default
+would be a bound nobody chose, on the one lease no process is watching. Its maximum TTL MUST be
+**shorter** than the maximum for a lease with a handle. And it MUST be reported with a holder state
+of its own, distinct from the one that means "the process that took this lease is gone": that state
+reports a lease outliving its caller as a fault, and here it is the contract.
 
 **[FACT-14]** Leases MUST live in the same runtime location class as [CLK-9]: surviving
 suspend/resume, cleared by a cold boot.
@@ -1592,6 +1631,19 @@ the reader looking in the wrong place. The 10 ms saved is not worth it.)*
 **[OBS-4]** `doctor` MUST exit non-zero if any configuration fault, any `INDETERMINATE` fact, or
 any standing hazard is present.
 
+**[OBS-4b] — non-zero MUST say which kind.** The exit status MUST distinguish *a standing hazard or
+a warning* — a `[when]` ceiling ([CEIL-7]), a configuration warning, a screen divergence ([OBS-8]) —
+from *something broken*: a configuration fault, an `INDETERMINATE` fact, an action with no
+mechanism, or a second candidate owner of the power state ([OBS-3].11). Both remain non-zero, so
+[OBS-4] is unchanged; what is added is the distinction.
+
+*(Measured: [CEIL-7] requires every ceiling to be reported as a standing hazard, and a policy that
+uses ceilings has them permanently and by design. With a two-valued verdict the status is therefore
+pinned at "something to say" for the life of the machine: `doctor || alert` alerts for ever, and the
+one command written to report what is broken cannot be read by anything that would act on the
+answer. Observed on a machine with three ceilings and nothing else wrong.)* A probe is
+`doctor; test $? -lt 2`.
+
 **[OBS-5]** Every action that fires MUST produce exactly one log record naming: the action, the
 resolved instant, the winning block, the clock and origin it was measured on, and whether the
 action was autonomous, requested, or forced.
@@ -2303,6 +2355,9 @@ for removal, the measurement is the thing to re-run first.
 | [OBS-3].11 | Two owners of power, neither aware of the other (§13.3). |
 | [HUM-8], [HUM-9] | `human_active` reading FALSE while somebody played, on a machine whose only input device no display server reports — and the OLED panel that blanked in their face because of it. |
 | [FACT-13b] | A machine held awake by a lease that named no holder — and the bystander an unqualified pid would have pointed at. |
+| [FACT-8], [FACT-10b] | A session with nobody behind it counted as presence for 36 h 47 min — and the activity flag that still said `yes` while it happened. |
+| [FACT-13c] | A lease form that cannot be used at all from the one place that most needs it: a driver that is not a process of the machine. |
+| [OBS-4b] | A `doctor` pinned at non-zero for the life of a machine, by hazards the configuration was written to have. |
 | [FACT-11] | `delay` locks read as vetoes, making the fact permanently true. |
 | [FACT-12], §13.2 | An inhibitor design that cannot see a 150 GB download. |
 | [FACT-18] | A veto built on desktop inhibition APIs that report empty while an inhibit is held. |

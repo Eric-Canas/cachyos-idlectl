@@ -15,6 +15,58 @@ interface `io.github.ericcanas.Idlectl1` are the public API and follow SemVer st
 
 Nothing yet.
 
+## [0.7.0] - 2026-08-16
+
+Four changes, all of them from one incident: a machine that could not power off for **36 h 47 min**
+while every command a person types first said nothing was wrong.
+
+### Added
+
+- **`idlectl lease acquire --detach`** — a lease with no descriptor holding it up, for work whose
+  driver is not a process of this machine at all. A job conducted over the network has no local
+  command to hang a lease's life on, and the alternative the help text documents — background the
+  client and stop it when the work is done — is exactly what leaves orphans behind. The trade is
+  stated rather than hidden: nothing can notice that the caller died, so `--ttl` is **mandatory**
+  here and capped at **4h** rather than the full day. `lease list` shows it as `detached`, never
+  `gone`: that word reports a lease outliving the process that took it, and here it is the contract.
+  New D-Bus method `AcquireDetachedLease`; new requirement [FACT-13c].
+- **`Holding(action)`** on the D-Bus interface — the list `Explain()` renders as `held by`, as data.
+- **`doctor` reports the processes in each remote session's scope**, each named ([FACT-10b]). The
+  age said what shape you were looking at; this says what to do about it, and the gap mattered here
+  because `loginctl terminate-session` is a silent no-op on an abandoned scope.
+
+### Changed
+
+- **A session that is `closing` no longer counts as somebody being connected** ([FACT-8]). Its PAM
+  session has closed and its scope is abandoned: processes remain, nobody is behind them. This is
+  the 36 h 47 min — a foreground client outlived its own SSH connection, kept the session scope open
+  and held `poweroff` at `never` through **4 490** evaluations. ⚠️ The state, not the activity flag:
+  an abandoned session still reports `Active=yes`, so the obvious property changes nothing and looks
+  fixed. Work that legitimately outlives its shell is what a lease is for, and a lease expires.
+- **`lease acquire` stops waiting when its own lease stops existing.** It used to park on a future
+  that never completes, so a client whose lease had been reaped at its TTL — or dropped by a daemon
+  restart — went on standing there protecting nothing and holding a login session open. It now exits
+  non-zero and says which of the two happened. With a command after `--`, the command is not killed,
+  but a lease that disappears under it is announced loudly on stderr.
+- **`lease list` can no longer answer "all clear" when it is not.** With no leases held but something
+  else retaining `poweroff`, it names the holder and points at `explain`. `status` gains the same
+  line: its `holding this machine awake` section used to be omitted entirely on a machine held awake
+  by a fact, and an absent section reads as "nothing is holding it".
+- **`explain` prints the evidence for a fact that is TRUE**, not only for `indeterminate` and
+  `unavailable`. The string naming the session, the user and how long ago it opened was already
+  built; only `doctor` printed it, and `doctor` is not what somebody types when they ask why the
+  machine will not rest.
+- **`doctor`'s exit status is three-valued** ([OBS-4b]): `0` nothing to report, `1` standing hazards
+  or configuration warnings, `2` something broken. [OBS-4]'s rule is unchanged — all three of a
+  configuration fault, an indeterminate fact and a standing hazard still exit non-zero — but a policy
+  that uses `[when]` ceilings has standing hazards permanently and by design, so a two-valued verdict
+  pinned the status at non-zero for the life of the machine and `doctor || alert` alerted for ever.
+  A probe is now `idlectl doctor; test $? -lt 2`.
+
+  **Migration.** The D-Bus method `Doctor()` returns `(s, u)` where it returned `(s, b)`; the
+  `healthy` boolean is now a `severity` integer. Any client reading it must be updated together with
+  the daemon. A shell caller that tested for non-zero keeps working unchanged.
+
 ## [0.6.0] - 2026-07-29
 
 ### Added

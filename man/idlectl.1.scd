@@ -10,7 +10,7 @@ idlectl - inspect and control this machine's idle and power policy
 *idlectl* explain [_action_] [--json]++
 *idlectl* doctor [--json]++
 *idlectl* rest [_action_] [--now] [--force --why _text_]++
-*idlectl* lease acquire _id_ [--ttl _duration_] [--why _text_]++
+*idlectl* lease acquire _id_ [--ttl _duration_] [--why _text_] [--detach]++
 *idlectl* lease release _id_++
 *idlectl* lease list [--json]++
 *idlectl* reload++
@@ -91,6 +91,16 @@ An _action_ is one of *screen_off*, *suspend*, *hibernate* or *poweroff*.
 	that crashes cannot pin the machine awake forever, and it expires at its
 	*--ttl* (default *1h*) if the holder survives but forgets.
 
+	Because the handle is a file descriptor, this command *stays in the foreground*
+	holding it. Give it a command after *--* and it holds the lease for exactly as
+	long as that command runs. With no command it waits, and it *stops waiting the
+	moment its own lease stops existing* -- the ttl expired, or the daemon was
+	restarted and dropped every lease with its connection -- exiting non-zero and
+	saying so. Standing there after the lease is gone protects nothing and keeps a
+	login session open, which is a veto of its own.
+
+	For work whose driver is not a process of this machine, see *--detach*.
+
 *lease release* _id_
 	Release a lease early.
 
@@ -162,7 +172,20 @@ An _action_ is one of *screen_off*, *suspend*, *hibernate* or *poweroff*.
 
 *--ttl* _duration_
 	For *lease acquire*. How long the lease lives if nothing releases it. Default
-	*1h*.
+	*1h*, and *mandatory* with *--detach*.
+
+*--detach*
+	For *lease acquire*. Take the lease and return immediately, leaving it with the
+	daemon; end it with *lease release* _id_.
+
+	This is for work that is not a process of this machine at all -- a job driven
+	over the network, where there is no local command to hold the lease and
+	backgrounding this one would leave an orphan behind.
+
+	What it gives up is worth stating: nothing can then notice that the caller died,
+	so the ttl is the only bound left. That is why *--ttl* is mandatory here and why
+	it is capped at *4h* rather than the day an attached lease may ask for.
+	*lease list* shows such a lease as *detached* rather than naming a holder.
 
 *--why* _text_
 	Reason, recorded in the journal and shown by *lease list*.
@@ -205,10 +228,24 @@ An _action_ is one of *screen_off*, *suspend*, *hibernate* or *poweroff*.
 	Failure: the daemon is unreachable, authorisation was refused, or a
 	configuration file was rejected. The reason is printed on standard error.
 
-	Also the exit status of *doctor* when it found something wrong -- an enabled
-	fact reading *indeterminate*, a rejected configuration file, or an action the
-	configuration relies on that this machine cannot perform. The report is still
-	printed; the status is what makes it usable from a script.
+	Also the exit status of *doctor* when what it found is a *standing hazard or a
+	warning*: a *[when]* ceiling, a configuration warning, or a screen that has
+	diverged from what the daemon asked for. These are real risks and they are also
+	the configuration doing what it was written to do, so on a machine that uses
+	ceilings this status is permanent by design.
+
+*2*
+	The exit status of *doctor* when something is *broken*: an enabled fact reading
+	*indeterminate*, a configuration fault, an action the configuration relies on
+	that this machine cannot perform, or a second candidate owner of the power
+	state. The report is still printed; the status is what makes it usable from a
+	script.
+
+	This is the distinction that makes *doctor* usable as a monitoring probe. A
+	two-valued verdict pinned the status at 1 for the life of a machine with
+	ceilings, so *doctor || alert* alerted for ever. Write it as:
+
+		idlectl doctor; test $? -lt 2
 
 # EXAMPLES
 
@@ -218,10 +255,15 @@ Find out why a machine will not sleep:
 
 Hold a machine awake for a long job, and let it rest again afterwards:
 
-	idlectl lease acquire nightly-build --ttl 6h --why "training run"
-	# ... work ...
-	idlectl lease release nightly-build
+	idlectl lease acquire nightly-build --ttl 6h --why "training run" -- ./train.sh
 	idlectl rest --now
+
+Hold a machine awake for work that is being driven from somewhere else:
+
+	# on the machine, from wherever the job is conducted
+	idlectl lease acquire remote-job --ttl 2h --why "render batch" --detach
+	# ... the driver talks to the machine over the network ...
+	idlectl lease release remote-job
 
 Check a configuration change before applying it:
 

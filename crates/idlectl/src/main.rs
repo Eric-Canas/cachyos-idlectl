@@ -79,7 +79,10 @@ fn write_str(text: &str) {
 )]
 trait Manager {
     fn explain(&self, action: &str) -> zbus::Result<String>;
-    fn doctor(&self) -> zbus::Result<(String, bool)>;
+    /// `(text, severity)` — 0 nothing to report, 1 hazards or warnings, 2 something broken.
+    fn doctor(&self) -> zbus::Result<(String, u32)>;
+    /// The policy blocks holding `action`, by name. Empty for an unknown action.
+    fn holding(&self, action: &str) -> zbus::Result<Vec<String>>;
     fn report(&self) -> zbus::Result<String>;
     fn rest(&self, action: &str) -> zbus::Result<bool>;
     fn rest_pending(&self, action: &str, ttl_usec: u64) -> zbus::Result<bool>;
@@ -91,6 +94,7 @@ trait Manager {
         why: &str,
         ttl_usec: u64,
     ) -> zbus::Result<zbus::zvariant::OwnedFd>;
+    fn acquire_detached_lease(&self, who: &str, why: &str, ttl_usec: u64) -> zbus::Result<()>;
     fn release_lease(&self, who: &str) -> zbus::Result<bool>;
     /// `(who, why, acquired_usec, expires_usec, uid, holder_pid, holder_state, holder_comm)`.
     /// `holder_pid` is 0 when unknown and means nothing without `holder_state` beside it —
@@ -257,14 +261,30 @@ enum LeaseCommand {
     /// foreground** holding it: run the work as a child of it, or background it and stop
     /// it when the work is done. A command that exited immediately would release the
     /// lease it had just taken.
+    ///
+    /// For work that is not a process of this machine at all — a job driven over the
+    /// network — see `--detach`.
     Acquire {
         /// Identifier for the holder, shown by `idlectl lease list`.
         #[arg(value_name = "ID")]
         id: String,
 
-        /// Time to live. The lease expires on its own after this.
-        #[arg(long, value_name = "DURATION", default_value = "1h")]
-        ttl: String,
+        /// Time to live. The lease expires on its own after this. Default 1h; required
+        /// with --detach.
+        #[arg(long, value_name = "DURATION")]
+        ttl: Option<String>,
+
+        /// Take the lease and return immediately, leaving it with the daemon.
+        ///
+        /// For work whose driver is not a process of this machine: a job conducted over the
+        /// network has no local command to hang a lease's life on, and backgrounding this
+        /// one is what leaves orphans behind.
+        ///
+        /// What it gives up, said plainly: nothing can then notice that the caller died, so
+        /// the TTL is the only bound left. It must be stated with --ttl, it is capped at 4h,
+        /// and `idlectl lease release ID` ends it early.
+        #[arg(long, conflicts_with = "command")]
+        detach: bool,
 
         /// Reason, shown by `idlectl lease list` and recorded in the journal.
         #[arg(long, value_name = "TEXT")]
@@ -422,6 +442,45 @@ async fn with_version_hint(manager: &ManagerProxy<'_>, err: zbus::Error) -> anyh
     }
 }
 
+/// How often a held lease is re-checked against the daemon while `acquire` waits on it.
+///
+/// Five seconds. The wait exists to catch a lease that ended without its holder noticing, and
+/// the two ways that happens — a TTL reaped by the daemon, and a daemon restart that drops
+/// every lease with its connection — are both minutes-scale events. `ListLeases` is not
+/// polkit-checked and costs one round trip.
+const LEASE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `id` is still held, according to the daemon.
+///
+/// Deliberately asks the daemon rather than trusting a local deadline: the TTL is enforced
+/// there, and a monotonic timer here would under-count across a suspend anyway.
+async fn lease_is_held(manager: &ManagerProxy<'_>, id: &str) -> bool {
+    manager
+        .list_leases()
+        .await
+        .is_ok_and(|leases| leases.iter().any(|lease| lease.0 == id))
+}
+
+/// Blocks until `id` stops being held, and says why in words a caller can act on.
+async fn lease_ended(manager: &ManagerProxy<'_>, id: &str) -> String {
+    loop {
+        async_io::Timer::after(LEASE_POLL).await;
+        match manager.list_leases().await {
+            Ok(leases) if leases.iter().any(|lease| lease.0 == id) => {}
+            Ok(_) => {
+                return
+                    "is no longer held: its ttl expired, or something released it. Nothing has been protecting this machine since."
+                        .to_owned();
+            }
+            // A daemon that stopped answering has also stopped holding leases: they live in
+            // its memory and die with its connection. Standing here would protect nothing.
+            Err(err) => {
+                return format!("cannot be confirmed: the daemon stopped answering ({err})");
+            }
+        }
+    }
+}
+
 /// How a lease's holder is shown: the pid, and what that pid means now.
 ///
 /// The state is never dropped from the rendering. A bare `pid 4321` next to a held lease
@@ -437,6 +496,9 @@ fn holder_label(pid: u32, state: &str, comm: &str) -> String {
         // Deliberately unnamed. Naming the current occupant of a recycled pid is how a
         // bystander gets killed by somebody following a diagnostic.
         "recycled" => format!("pid {pid} (recycled)"),
+        // Not "gone": that word reports a lease outliving the process that took it, which is
+        // an eyebrow-raiser. Here there was never a holding process, on purpose.
+        "detached" => "detached".to_owned(),
         _ => "pid unknown".to_owned(),
     }
 }
@@ -511,7 +573,11 @@ async fn status(manager: &ManagerProxy<'_>, json: bool) -> Result<std::process::
         }
     };
     let pending = manager.pending().await.unwrap_or_default();
-    if !leases.is_empty() || !pending.is_empty() {
+    // The blocks holding poweroff belong here too. Without them this section simply did not
+    // exist on a machine held awake by a fact, and its absence reads as "nothing is holding
+    // it" — which is exactly the wrong thing to conclude and exactly what was concluded.
+    let holders = manager.holding("poweroff").await.unwrap_or_default();
+    if !leases.is_empty() || !pending.is_empty() || !holders.is_empty() {
         outln!();
         outln!("holding this machine awake");
         for (who, why, _acquired, expires, uid, pid, state, comm) in &leases {
@@ -523,6 +589,9 @@ async fn status(manager: &ManagerProxy<'_>, json: bool) -> Result<std::process::
             };
             let holder = holder_label(*pid, state, comm);
             outln!("  lease    {who:<22} uid {uid:<6} {holder:<20} {when}{reason}");
+        }
+        if !holders.is_empty() {
+            outln!("  poweroff {:<22} {}", "", holders.join(", "));
         }
         for (action, expires, uid) in &pending {
             let when = in_from_now(*expires).unwrap_or_else(|| "expiring".to_owned());
@@ -556,7 +625,7 @@ async fn explain(
 }
 
 async fn doctor(manager: &ManagerProxy<'_>, json: bool) -> Result<std::process::ExitCode> {
-    let (text, healthy) = manager.doctor().await?;
+    let (text, severity) = manager.doctor().await?;
     if json {
         outln!("{}", manager.report().await?);
     } else {
@@ -565,11 +634,15 @@ async fn doctor(manager: &ManagerProxy<'_>, json: bool) -> Result<std::process::
     // The exit status is the daemon's verdict, not a re-derivation from the text. A client
     // that parsed prose to decide would disagree with the daemon the first time a word
     // changed.
-    Ok(if healthy {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    })
+    //
+    // Three values, not two. A policy that uses `[when]` ceilings has standing hazards
+    // permanently and by design, so a two-valued verdict pinned this at "something to say"
+    // for the life of the machine and made `doctor || alert` alert forever — which is how the
+    // one command written to say what is broken ended up unusable by anything that would act
+    // on the answer. A probe is `idlectl doctor; test $? -lt 2`.
+    Ok(std::process::ExitCode::from(
+        u8::try_from(severity).unwrap_or(2),
+    ))
 }
 
 async fn rest(manager: &ManagerProxy<'_>, args: RestArgs) -> Result<std::process::ExitCode> {
@@ -636,18 +709,31 @@ async fn lease(
         LeaseCommand::Acquire {
             id,
             ttl,
+            detach,
             why,
             command,
         } => {
-            let ttl = idlectl_config::parse_duration(&ttl)
+            // A detached lease has no descriptor to end it, so its TTL is the only bound
+            // left and the 1h default would be a bound nobody chose. Refused here rather
+            // than in the daemon as well, so the message names the flag the caller typed.
+            if detach && ttl.is_none() {
+                anyhow::bail!("--detach requires --ttl: it is the only thing that can end it");
+            }
+            let ttl = idlectl_config::parse_duration(ttl.as_deref().unwrap_or("1h"))
                 .map_err(|err| anyhow::anyhow!("--ttl: {err}"))?;
-            let handle = manager
-                .acquire_lease(
-                    &id,
-                    why.as_deref().unwrap_or(""),
-                    u64::try_from(ttl.as_micros()).unwrap_or(u64::MAX),
-                )
-                .await?;
+            let ttl_usec = u64::try_from(ttl.as_micros()).unwrap_or(u64::MAX);
+            let why = why.unwrap_or_default();
+
+            if detach {
+                manager.acquire_detached_lease(&id, &why, ttl_usec).await?;
+                outln!(
+                    "lease {id} held, detached, for up to {}s. Release it with `idlectl lease release {id}`.",
+                    ttl.as_secs()
+                );
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
+
+            let handle = manager.acquire_lease(&id, &why, ttl_usec).await?;
 
             if command.is_empty() {
                 eprintln!(
@@ -656,14 +742,40 @@ async fn lease(
                 );
                 // Holding the descriptor IS the lease. Returning here would release it,
                 // which is why this blocks rather than printing a handle and exiting.
-                futures_lite::future::pending::<()>().await;
-                unreachable!()
+                //
+                // What it must NOT do is block for ever. This used to park on a future that
+                // never completes, so a process whose lease had already been reaped at its
+                // TTL — or dropped by a daemon restart — went on standing there holding its
+                // session open, protecting nothing. Measured once at 36h47m of a machine
+                // that could not power off, with the lease long gone.
+                let ended = lease_ended(manager, &id).await;
+                drop(handle);
+                eprintln!("idlectl: lease {id} {ended}");
+                return Ok(std::process::ExitCode::from(1));
             }
 
-            let status = std::process::Command::new(&command[0])
+            let mut child = std::process::Command::new(&command[0])
                 .args(&command[1..])
-                .status()
+                .spawn()
                 .with_context(|| format!("cannot run {}", command[0]))?;
+
+            // Spawned rather than run to completion so the lease can be watched alongside
+            // it. The child is not killed when the lease goes — that decision belongs to
+            // whoever wrote the job — but it is never silent about it either, because a job
+            // that believes it is protected and is not is the whole failure this guards.
+            let mut warned = false;
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                async_io::Timer::after(LEASE_POLL).await;
+                if !warned && !lease_is_held(manager, &id).await {
+                    warned = true;
+                    eprintln!(
+                        "idlectl: WARNING lease {id} is no longer held and its command is still running; this machine may now rest under it"
+                    );
+                }
+            };
             // Explicit, so the lease's lifetime is visibly tied to the child's and not to
             // whatever the optimiser decides about an unused binding.
             drop(handle);
@@ -706,6 +818,15 @@ async fn lease(
                 outln!("{}", serde_json::to_string_pretty(&rows)?);
             } else if leases.is_empty() {
                 outln!("no leases held");
+                // "no leases held" is a verdict on leases and reads as a verdict on the
+                // machine. It was read that way for 36 hours while a fact held poweroff at
+                // `never`, so the one command that cannot see past its own mechanism now says
+                // where to look next.
+                let holders = manager.holding("poweroff").await.unwrap_or_default();
+                if !holders.is_empty() {
+                    outln!("  \u{2014} poweroff is held by {}", holders.join(", "));
+                    outln!("    run `idlectl explain` for the whole accounting");
+                }
             } else {
                 for (who, why, _acquired, expires, uid, pid, state, comm) in leases {
                     let when = in_from_now(expires).map_or_else(

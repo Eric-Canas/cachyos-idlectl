@@ -110,13 +110,24 @@
     <method name="Doctor">
       <arg name="text" type="s" direction="out"/>
       <!--
-        Whether everything is in order. The client's exit status is THIS, never a
-        re-reading of the text: [OBS-4] makes doctor non-zero if any configuration
-        fault, any indeterminate fact, or any standing hazard is present — three
-        conditions, not one — and a client that grepped the prose to decide would
-        disagree with the daemon the first time a word changed.
+        How bad what it found is. The client's exit status is THIS, never a re-reading
+        of the text: a client that grepped the prose to decide would disagree with the
+        daemon the first time a word changed.
+
+          0  nothing to report
+          1  standing hazards or configuration warnings — real risks, and the
+             configuration doing exactly what it was written to do
+          2  something broken: a configuration fault, a detector that cannot read its
+             source, an action with no mechanism, or a second owner of this machine's
+             power
+
+        [OBS-4]'s rule is kept: all three of a configuration fault, an indeterminate
+        fact and a standing hazard still exit non-zero. What is added is WHICH KIND,
+        and it had to be: a policy that uses ceilings has standing hazards permanently,
+        so a two-valued verdict never returns 0 on a healthy machine and `doctor ||
+        alert` alerts for ever. A monitoring probe is `doctor; test $? -lt 2`.
       -->
-      <arg name="healthy" type="b" direction="out"/>
+      <arg name="severity" type="u" direction="out"/>
     </method>
 
     <!--
@@ -266,6 +277,31 @@
     </method>
 
     <!--
+      Take a lease with NO descriptor holding it up. Returns nothing.
+
+      For work whose driver is not a process of this machine: a job conducted over the
+      network has no local command to hang a lease's life on, and the alternative
+      AcquireLease documents — background the client and stop it when the work is done —
+      is what leaves orphans behind.
+
+      The trade is explicit rather than hidden. Nothing can notice that the caller died,
+      so `ttl_usec` is the only bound left: it MUST be non-zero (there is no default
+      here, because a default would be a bound nobody chose) and it is capped at four
+      hours rather than AcquireLease's day.
+
+      ListLeases reports its holder_state as `detached`, never `gone`.
+
+      polkit: io.github.ericcanas.Idlectl1.lease
+    -->
+    <method name="AcquireDetachedLease">
+      <arg name="who" type="s" direction="in"/>
+      <arg name="why" type="s" direction="in"/>
+      <arg name="ttl_usec" type="t" direction="in"/>
+      <annotation name="io.github.ericcanas.Idlectl1.PolkitAction"
+                  value="io.github.ericcanas.Idlectl1.lease"/>
+    </method>
+
+    <!--
       Release a lease by name, before its handle is closed and before its TTL expires.
 
       Returns whether one was held. Releasing only ever permits the machine to sleep,
@@ -296,6 +332,10 @@
         recycled  : that pid is live but belongs to a DIFFERENT process now. holder_comm
                     is empty on purpose, because naming the bystander would invite
                     killing it.
+        detached  : the lease was taken with AcquireDetachedLease, so there never was a
+                    holding process. Distinct from `gone` on purpose: `gone` reports a
+                    lease outliving the process that asked for it, and this is the
+                    contract rather than a surprise. holder_pid is 0.
         unknown   : no pid was recorded; holder_pid is 0.
 
       A client MUST NOT act on holder_pid without reading holder_state. The daemon
@@ -304,6 +344,25 @@
     -->
     <method name="ListLeases">
       <arg name="leases" type="a(ssttuuss)" direction="out"/>
+    </method>
+
+    <!--
+      The policy blocks holding `action` right now, by name: the list Explain() renders
+      as `held by`, offered as data.
+
+      It exists because "is anything keeping this machine awake?" was being answered by
+      commands that could only see their own mechanism. With no leases held, a client
+      printed "no leases held" while a fact held poweroff at `never`, and that reads as
+      a verdict on the machine rather than on leases. Measured: it was read that way for
+      36 hours.
+
+      Empty for an action name this daemon does not know, and for a daemon that has not
+      completed an evaluation yet. Not polkit-checked: seeing what holds a machine awake
+      is diagnosis.
+    -->
+    <method name="Holding">
+      <arg name="action" type="s" direction="in"/>
+      <arg name="holders" type="as" direction="out"/>
     </method>
 
     <!--

@@ -258,7 +258,17 @@ fn explain_block(
     let _ = writeln!(line);
     out.push_str(&line);
 
-    if matches!(state, FactState::Indeterminate | FactState::Unavailable) && !detail.is_empty() {
+    // A TRUE fact gets its evidence printed for the same reason the other two do, and the
+    // omission was expensive: `explain` would say `held by while.remote_session` and stop,
+    // while the string that names the session, the user and how long ago it opened was
+    // already built and already sitting in the reading. The answer existed; only `doctor`
+    // printed it, and `doctor` is not what somebody types when they ask why the machine will
+    // not rest.
+    if matches!(
+        state,
+        FactState::True | FactState::Indeterminate | FactState::Unavailable
+    ) && !detail.is_empty()
+    {
         let _ = writeln!(out, "  {:<28}   {}", "", detail);
     }
 }
@@ -309,6 +319,18 @@ fn floor_reason(floor: ImplicitFloor, engine: &Engine) -> String {
     }
 }
 
+/// Which blocks are holding `action` right now, by name.
+///
+/// The same list `explain` prints as `held by`, offered as data. A client that wanted it had
+/// to parse the prose, and prose changes; this does not.
+#[must_use]
+pub fn holding(engine: &Engine, action: Action) -> Vec<String> {
+    engine
+        .decision
+        .as_ref()
+        .map_or_else(Vec::new, |decision| won_by(decision.get(action)))
+}
+
 fn won_by(resolution: &ActionResolution) -> Vec<String> {
     let mut names: Vec<String> = resolution
         .holding()
@@ -322,15 +344,33 @@ fn won_by(resolution: &ActionResolution) -> Vec<String> {
     names
 }
 
+/// `doctor` found nothing to report.
+pub const DOCTOR_OK: u32 = 0;
+/// `doctor` found standing hazards or configuration warnings: real risks, and the
+/// configuration doing what it was written to do.
+pub const DOCTOR_HAZARD: u32 = 1;
+/// `doctor` found something broken: a configuration fault, a detector that cannot read its
+/// source, an action with no mechanism, or a second owner of this machine's power.
+pub const DOCTOR_FAULT: u32 = 2;
+
 /// [OBS-3]: what works here, what does not, and what else claims to own this machine.
 ///
-/// Returns the text and whether everything is in order. [OBS-4] pins the second: `doctor`
-/// exits non-zero if **any** configuration fault, **any** indeterminate fact, or **any**
-/// standing hazard is present. All three, not just the first.
+/// Returns the text and **how bad** what it found is.
+///
+/// [OBS-4] requires a non-zero exit for any configuration fault, any indeterminate fact and
+/// any standing hazard alike. That is kept — what changes is that non-zero now says which
+/// kind. It has to: a machine whose policy uses ceilings has standing hazards permanently and
+/// by design, so a two-valued verdict pins the exit code at "something to say" for the life of
+/// the machine, and the one command written to report what is broken cannot be read by
+/// anything that would act on the answer.
+///
+/// [`DOCTOR_HAZARD`] is a warning about a real risk that is nonetheless the configuration
+/// working as written; [`DOCTOR_FAULT`] is something that stops this daemon doing what it was
+/// told. A probe is `doctor; test $? -lt 2`.
 #[must_use]
-pub async fn doctor(engine: &Engine) -> (String, bool) {
+pub async fn doctor(engine: &Engine) -> (String, u32) {
     let mut out = String::new();
-    let mut healthy = true;
+    let mut severity = DOCTOR_OK;
     let now = crate::clock::now();
 
     // 8. The configuration actually read, in effective order.
@@ -340,7 +380,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
     }
     // 9. Any fault currently vetoing.
     for fault in &engine.faults {
-        healthy = false;
+        severity = severity.max(DOCTOR_FAULT);
         let _ = writeln!(out, "  FAULT     {fault}");
     }
     if !engine.faults.is_empty() {
@@ -354,6 +394,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
         );
     }
     for warning in &engine.warnings {
+        severity = severity.max(DOCTOR_HAZARD);
         let _ = writeln!(out, "  warning   {warning}");
     }
 
@@ -370,7 +411,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
         )
     );
     if engine.last_eval.is_none() {
-        healthy = false;
+        severity = severity.max(DOCTOR_FAULT);
     }
     let _ = writeln!(
         out,
@@ -402,7 +443,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
         );
 
         if state == FactState::Indeterminate && enabled {
-            healthy = false;
+            severity = severity.max(DOCTOR_FAULT);
             let inert: Vec<String> = engine
                 .policy
                 .blocks
@@ -521,7 +562,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
                     // not exempt -- an idle daemon that cannot rest the machine has nothing
                     // left to offer.
                     if action != "hibernate" {
-                        healthy = false;
+                        severity = severity.max(DOCTOR_FAULT);
                     }
                     let _ = writeln!(out, "{action:<17} {detail}");
                     if action == "hibernate" {
@@ -546,7 +587,9 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
     if let Some(divergence) = engine.screen_divergence
         && divergence.settled(now)
     {
-        healthy = false;
+        // A hazard, not a fault: the daemon is working exactly as designed and is
+        // deliberately not correcting this.
+        severity = severity.max(DOCTOR_HAZARD);
         let _ = writeln!(
             out,
             "  DIVERGED  the screen has disagreed with this daemon for {}",
@@ -572,7 +615,9 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
     // right now.
     let ceilings: Vec<&Block> = engine.policy.blocks_of(BlockKind::When).collect();
     if !ceilings.is_empty() {
-        healthy = false;
+        // The reason the verdict had to grow a third value. A ceiling is a hazard worth
+        // naming every single time and is also, on a machine that uses them, permanent.
+        severity = severity.max(DOCTOR_HAZARD);
         let _ = writeln!(out);
         let _ = writeln!(out, "standing hazards");
         for block in ceilings {
@@ -649,7 +694,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
             "  no other candidate owner of this machine's power state found"
         );
     } else {
-        healthy = false;
+        severity = severity.max(DOCTOR_FAULT);
         for conflict in conflicts {
             let _ = writeln!(out, "  CONFLICT  {conflict}");
         }
@@ -661,7 +706,7 @@ pub async fn doctor(engine: &Engine) -> (String, bool) {
 
     // 5. WITHDRAWN -- there is no `collapsible` key to report.
 
-    (out, healthy)
+    (out, severity)
 }
 
 /// The machine-readable report.
