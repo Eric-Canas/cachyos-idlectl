@@ -249,8 +249,29 @@ fn explain_block(
         Some(r) if r.satisfied_by_request => {
             let _ = write!(line, " -> now (satisfied by the request)");
         }
+        // [CEIL-11]: said in words, with the fact and what it reads, because "contributes
+        // nothing" would send somebody looking for why a ceiling they can see is true is not
+        // acting -- and this is the one answer to that.
+        Some(r) if r.suppressed_by.is_some() => {
+            if let Some(fact) = r.suppressed_by {
+                let _ = write!(
+                    line,
+                    " -> SUPPRESSED: not in force while {} is {} (unless)",
+                    fact.name(),
+                    condition_state(engine, Condition::Fact(fact))
+                );
+            }
+        }
         Some(r) => {
             let _ = write!(line, " -> {}", r.deadline);
+            if let Some(fact) = block.unless {
+                let _ = write!(
+                    line,
+                    " (unless {}: {})",
+                    fact.name(),
+                    condition_state(engine, Condition::Fact(fact))
+                );
+            }
         }
         None => line.push_str(" -> contributes nothing"),
     }
@@ -623,8 +644,12 @@ pub async fn doctor(engine: &Engine) -> (String, u32) {
         for block in ceilings {
             let _ = writeln!(
                 out,
-                "  ceiling {} can pull an action earlier than any floor allows",
-                block.id
+                "  ceiling {} can pull an action earlier than any floor allows{}",
+                block.id,
+                block.unless.map_or_else(String::new, |fact| format!(
+                    ", except while {} is true or indeterminate",
+                    fact.name()
+                ))
             );
         }
     }

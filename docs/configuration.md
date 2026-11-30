@@ -72,6 +72,20 @@ every floor it defeated with each floor's reason.
 A ceiling can only ever pull an action **earlier**. It can never delay one, so `[when ...]` is never
 a way to keep a machine awake.
 
+A ceiling can also say when it does **not** apply. `unless` names one fact; while that fact is true
+or indeterminate the ceiling is not in force and contributes nothing to any action:
+
+```toml
+[when.steam_game_running]
+suspend = "30m"             # a game nobody has touched for half an hour is abandoned...
+unless = "lease_held"       # ...unless a job holds a lease, which must not be suspended under
+```
+
+When the fact is false or unavailable the block is the absolute ceiling it always was. `unless` is
+a key of `[when]` blocks only (on a `[while]` block it is a configuration error, like a name that
+is not a fact), `idlectl explain` prints a suppressed ceiling as suppressed and names the fact, and
+the load-time warning and the `doctor` hazard line name the exception.
+
 ### Composition is over instants, not durations
 
 This is the part that is easy to get wrong, and getting it wrong causes a specific, reproducible

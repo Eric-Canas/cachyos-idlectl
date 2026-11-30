@@ -1108,6 +1108,32 @@ pub struct Block {
     pub enabled: bool,
     /// The per-action timeouts.
     pub timeouts: Timeouts,
+    /// `unless`, `[when]` blocks only ([CEIL-11]): while this fact is TRUE or INDETERMINATE
+    /// the block is not in force and contributes nothing to any action's ceiling. The
+    /// configuration loader refuses it on a `[while]` block, so on a floor it is always
+    /// [`None`].
+    pub unless: Option<FactId>,
+}
+
+impl Block {
+    /// The `unless` fact that currently takes this block out of force, if there is one
+    /// ([CEIL-11]).
+    ///
+    /// TRUE suppresses, and so does INDETERMINATE: doubt may prevent an action and must
+    /// never cause one ([FACT-4b]), and a ceiling is the one construct that can cause one.
+    /// FALSE and UNAVAILABLE do not suppress, so a machine without the capability the fact
+    /// reads behaves as if the key were not written.
+    #[must_use]
+    pub fn suppressed_by(&self, facts: &FactSet) -> Option<FactId> {
+        if self.id.kind != BlockKind::When {
+            return None;
+        }
+        let fact = self.unless?;
+        match facts.get(fact) {
+            FactState::True | FactState::Indeterminate => Some(fact),
+            FactState::False | FactState::Unavailable => None,
+        }
+    }
 }
 
 /// Per-fact configuration, from `[facts.<name>]`.
@@ -1318,9 +1344,16 @@ impl BlockEdges {
     pub fn observe(&mut self, policy: &Policy, facts: &FactSet, now: BootInstant) {
         for block in &policy.blocks {
             let state = block.id.condition.evaluate(facts);
-            if state.is_true() {
+            // [CEIL-11] A block its `unless` fact holds out of force is, for the purpose of
+            // its edge, not true: the clock counts from when it comes back into force, and
+            // not from an edge nobody could have acted on. Only a definite TRUE resets;
+            // doubt about the `unless` fact leaves a running edge alone, like any other.
+            let held_out = block
+                .unless
+                .is_some_and(|fact| block.id.kind == BlockKind::When && facts.get(fact).is_true());
+            if state.is_true() && !held_out {
                 self.since.entry(block.id).or_insert(now);
-            } else if state.is_definitely_false() {
+            } else if state.is_definitely_false() || held_out {
                 self.since.remove(&block.id);
             }
         }
@@ -1356,6 +1389,10 @@ pub struct Reason {
     /// Whether this block contributed `now` because the request satisfied it ([REQ-3],
     /// `rest --now`) rather than because of its configured timeout.
     pub satisfied_by_request: bool,
+    /// The `unless` fact that held this `[when]` block out of force ([CEIL-11]), when it did.
+    /// Such a block is recorded -- `explain` says it is suppressed and by what -- but its
+    /// deadline is [`Deadline::Never`] and it takes no part in the ceiling.
+    pub suppressed_by: Option<FactId>,
 }
 
 /// A floor that no block wrote, added by the engine itself.
@@ -1437,7 +1474,11 @@ impl ActionResolution {
     pub fn ceiling_blocks(&self) -> Vec<BlockId> {
         self.reasons
             .iter()
-            .filter(|r| r.block.kind == BlockKind::When && r.deadline == self.ceiling)
+            .filter(|r| {
+                r.block.kind == BlockKind::When
+                    && r.suppressed_by.is_none()
+                    && r.deadline == self.ceiling
+            })
             .map(|r| r.block)
             .collect()
     }
@@ -1777,6 +1818,7 @@ fn resolve_action(
                 origin,
                 deadline: Deadline::At(clocks.now),
                 satisfied_by_request: true,
+                suppressed_by: None,
             });
             continue;
         }
@@ -1784,6 +1826,22 @@ fn resolve_action(
         // [FACT-4b] Only TRUE selects. False, unavailable and indeterminate all contribute
         // nothing, in `[while]` and in `[when]` alike.
         if !state.is_true() {
+            continue;
+        }
+
+        // [CEIL-11] A ceiling its `unless` fact holds out of force. Recorded, so that
+        // `explain` can say "suppressed by lease_held" instead of the block merely vanishing
+        // from the answer, and kept out of every fold below.
+        if let Some(fact) = block.suppressed_by(facts) {
+            reasons.push(Reason {
+                block: block.id,
+                state,
+                clock: block.clock,
+                origin,
+                deadline: Deadline::Never,
+                satisfied_by_request: false,
+                suppressed_by: Some(fact),
+            });
             continue;
         }
 
@@ -1809,6 +1867,7 @@ fn resolve_action(
             origin,
             deadline,
             satisfied_by_request: false,
+            suppressed_by: None,
         });
     }
 
@@ -1838,7 +1897,7 @@ fn resolve_action(
     let ceiling = compose_ceiling(
         reasons
             .iter()
-            .filter(|r| r.block.kind == BlockKind::When)
+            .filter(|r| r.block.kind == BlockKind::When && r.suppressed_by.is_none())
             .map(|r| r.deadline)
             .chain(forced.then_some(Deadline::At(clocks.now))),
     );
@@ -1880,6 +1939,7 @@ mod tests {
             clock,
             enabled: true,
             timeouts,
+            unless: None,
         }
     }
 
@@ -2198,6 +2258,235 @@ mod tests {
             forced.suspend.due,
             "an explicit, logged override must be able to beat the human_active floor"
         );
+    }
+
+    /// The machine this was written for, reduced to the blocks that matter: the base schedule
+    /// rests by poweroff, a held lease floors every sleep action at `never`, and a game nobody
+    /// has touched for 30 minutes is a ceiling on suspend. `unless` is what the last one is
+    /// tested with.
+    fn game_ceiling_policy(unless: Option<FactId>) -> Policy {
+        let mut game_ceiling = block(
+            BlockKind::When,
+            Condition::Fact(FactId::SteamGameRunning),
+            Clock::HumanInput,
+            suspend_after(Timeout::After(secs(30 * MINUTE))),
+        );
+        game_ceiling.unless = unless;
+        Policy {
+            blocks: vec![
+                block(
+                    BlockKind::While,
+                    Condition::Always,
+                    Clock::HumanInput,
+                    Timeouts {
+                        screen_off: Some(Timeout::After(secs(15 * MINUTE))),
+                        suspend: Some(Timeout::Never),
+                        poweroff: Some(Timeout::After(secs(30 * MINUTE))),
+                        ..Timeouts::default()
+                    },
+                ),
+                block(
+                    BlockKind::While,
+                    Condition::Fact(FactId::LeaseHeld),
+                    Clock::HumanInput,
+                    Timeouts {
+                        suspend: Some(Timeout::Never),
+                        hibernate: Some(Timeout::Never),
+                        poweroff: Some(Timeout::Never),
+                        ..Timeouts::default()
+                    },
+                ),
+                game_ceiling,
+            ],
+            ..Policy::empty()
+        }
+    }
+
+    /// A game on screen, nobody has touched the machine for `idle_minutes`, and `lease` in
+    /// whatever state the test is about.
+    fn game_and_lease(idle_minutes: u64, lease: FactState) -> (FactSet, ClockSnapshot) {
+        let now = BootInstant::from_secs(10 * HOUR);
+        (
+            FactSet::new()
+                .with(FactId::SteamGameRunning, FactState::True)
+                .with(FactId::HumanActive, FactState::False)
+                .with(FactId::LeaseHeld, lease),
+            ClockSnapshot {
+                now,
+                human_input: ClockOrigin::At(now.saturating_sub(secs(idle_minutes * MINUTE))),
+                resume: ClockOrigin::NotYet,
+            },
+        )
+    }
+
+    /// [TEST-28], the half that matters most: with any lease held, the game ceiling must not
+    /// suspend, hibernate or power off, however long the game has been left alone.
+    #[test]
+    fn a_held_lease_beats_the_game_ceiling_it_is_named_in() {
+        let policy = game_ceiling_policy(Some(FactId::LeaseHeld));
+        let (facts, clocks) = game_and_lease(31, FactState::True);
+        let decision = evaluate(&policy, &facts, &clocks);
+
+        for action in [Action::Suspend, Action::Hibernate, Action::PowerOff] {
+            let resolution = decision.get(action);
+            assert!(
+                !resolution.due,
+                "{action} must not fire with a lease held, got {:?}",
+                resolution.deadline
+            );
+            assert_eq!(resolution.deadline, Deadline::Never, "{action}");
+        }
+        assert_eq!(decision.action_to_perform(), None);
+        assert!(!decision.suspend.ceiling_defeated_floor());
+        assert!(decision.suspend.ceiling_blocks().is_empty());
+    }
+
+    /// The other half: `unless` is not a way to disable the ceiling. Without a lease, a game
+    /// left alone for 30 minutes suspends exactly as it did before the key existed.
+    #[test]
+    fn without_a_lease_the_game_ceiling_suspends_as_before() {
+        let policy = game_ceiling_policy(Some(FactId::LeaseHeld));
+        for lease in [FactState::False, FactState::Unavailable] {
+            let (facts, clocks) = game_and_lease(31, lease);
+            let decision = evaluate(&policy, &facts, &clocks);
+            assert!(decision.suspend.due, "lease {lease:?}");
+            assert_eq!(decision.action_to_perform(), Some(Action::Suspend));
+            assert!(decision.suspend.ceiling_defeated_floor());
+            assert_eq!(
+                decision.suspend.ceiling_blocks(),
+                vec![BlockId::new(
+                    BlockKind::When,
+                    Condition::Fact(FactId::SteamGameRunning)
+                )]
+            );
+        }
+
+        // And not before its 30 minutes.
+        let (facts, clocks) = game_and_lease(29, FactState::False);
+        assert!(!evaluate(&policy, &facts, &clocks).suspend.due);
+    }
+
+    /// Doubt about the `unless` fact holds the ceiling out of force: doubt may prevent an
+    /// action and must never cause one ([FACT-4b]). Without `unless` the same ceiling beats
+    /// the doubt floor, which is what [CEIL-4] says a ceiling does.
+    #[test]
+    fn doubt_about_the_unless_fact_suppresses_the_ceiling() {
+        let (facts, clocks) = game_and_lease(31, FactState::Indeterminate);
+
+        let with = evaluate(
+            &game_ceiling_policy(Some(FactId::LeaseHeld)),
+            &facts,
+            &clocks,
+        );
+        assert!(!with.suspend.due);
+        assert_eq!(with.suspend.deadline, Deadline::Never);
+
+        let without = evaluate(&game_ceiling_policy(None), &facts, &clocks);
+        assert!(without.suspend.due, "the key is what changes the outcome");
+    }
+
+    /// Without the key nothing changed: the ceiling still defeats a held lease. This is the
+    /// behaviour of the incident of 2026-11-30, kept for every block that does not opt out.
+    #[test]
+    fn a_ceiling_without_unless_still_defeats_a_held_lease() {
+        let policy = game_ceiling_policy(None);
+        let (facts, clocks) = game_and_lease(31, FactState::True);
+        let decision = evaluate(&policy, &facts, &clocks);
+        assert!(decision.suspend.due);
+        assert!(decision.suspend.ceiling_defeated_floor());
+    }
+
+    /// `unless` names a fact, not a block: the blocks it is written on and the ones it is not
+    /// do not influence each other, so order still never matters ([MODEL-5]).
+    #[test]
+    fn unless_does_not_make_block_order_matter() {
+        let forwards = game_ceiling_policy(Some(FactId::LeaseHeld));
+        let mut backwards = forwards.clone();
+        backwards.blocks.reverse();
+        for lease in [
+            FactState::True,
+            FactState::False,
+            FactState::Indeterminate,
+            FactState::Unavailable,
+        ] {
+            let (facts, clocks) = game_and_lease(31, lease);
+            for action in Action::ALL {
+                assert_eq!(
+                    evaluate(&forwards, &facts, &clocks).get(action).deadline,
+                    evaluate(&backwards, &facts, &clocks).get(action).deadline,
+                    "{action} with lease {lease:?}"
+                );
+            }
+        }
+    }
+
+    /// A suppressed ceiling is recorded rather than dropped, so `explain` can say what held
+    /// it out of force and by which fact.
+    #[test]
+    fn a_suppressed_ceiling_is_recorded_with_what_suppressed_it() {
+        let policy = game_ceiling_policy(Some(FactId::LeaseHeld));
+        let (facts, clocks) = game_and_lease(31, FactState::True);
+        let decision = evaluate(&policy, &facts, &clocks);
+        let reason = decision
+            .suspend
+            .reasons
+            .iter()
+            .find(|r| r.block.kind == BlockKind::When)
+            .expect("the suppressed block must still appear among the reasons");
+        assert_eq!(reason.suppressed_by, Some(FactId::LeaseHeld));
+        assert_eq!(reason.deadline, Deadline::Never);
+    }
+
+    /// `unless` is a `[when]` key. On a floor the field is inert even if something put it
+    /// there, because a floor held out of force would be a way to shorten a veto.
+    #[test]
+    fn unless_is_never_read_on_a_floor() {
+        let mut floor = block(
+            BlockKind::While,
+            Condition::Always,
+            Clock::HumanInput,
+            suspend_after(Timeout::Never),
+        );
+        floor.unless = Some(FactId::LeaseHeld);
+        let facts = FactSet::new().with(FactId::LeaseHeld, FactState::True);
+        assert_eq!(floor.suppressed_by(&facts), None);
+    }
+
+    /// A ceiling on the `condition` clock counts from the edge at which it came into force,
+    /// not from one that happened while a lease held it out.
+    #[test]
+    fn a_suppressed_condition_clock_ceiling_restarts_when_it_comes_back() {
+        let mut ceiling = block(
+            BlockKind::When,
+            Condition::Fact(FactId::SteamGameRunning),
+            Clock::ConditionEdge,
+            suspend_after(Timeout::After(secs(30 * MINUTE))),
+        );
+        ceiling.unless = Some(FactId::LeaseHeld);
+        let id = ceiling.id;
+        let policy = Policy {
+            blocks: vec![ceiling],
+            ..Policy::empty()
+        };
+
+        let t0 = BootInstant::from_secs(HOUR);
+        let held = FactSet::new()
+            .with(FactId::SteamGameRunning, FactState::True)
+            .with(FactId::LeaseHeld, FactState::True);
+        let mut edges = BlockEdges::new();
+        edges.observe(&policy, &held, t0);
+        assert_eq!(edges.since(id), None, "no edge while it is held out");
+
+        let t1 = t0.checked_add(secs(40 * MINUTE)).unwrap();
+        let released = held.clone().with(FactId::LeaseHeld, FactState::False);
+        edges.observe(&policy, &released, t1);
+        assert_eq!(edges.since(id), Some(t1));
+
+        // Doubt about the lease neither starts nor resets a running edge.
+        let t2 = t1.checked_add(secs(5 * MINUTE)).unwrap();
+        let doubtful = held.with(FactId::LeaseHeld, FactState::Indeterminate);
+        edges.observe(&policy, &doubtful, t2);
+        assert_eq!(edges.since(id), Some(t1));
     }
 
     #[test]

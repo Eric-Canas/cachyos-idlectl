@@ -302,6 +302,10 @@ pub enum ErrorKind {
         /// The name as written.
         name: String,
     },
+    /// `unless` on a `[while]` block. It is a key of `[when]` ceilings only ([CEIL-11]):
+    /// on a floor it would be a way to shorten a veto, and a key that is accepted and then
+    /// ignored is a policy the operator believes is in force and is not ([CFG-19]).
+    UnlessOnAFloor,
     /// A timeout or duration that could not be parsed.
     BadTimeout {
         /// The value as written.
@@ -348,6 +352,10 @@ impl fmt::Display for ErrorKind {
                 }
                 Ok(())
             }
+            ErrorKind::UnlessOnAFloor => f.write_str(
+                "`unless` is a key of [when] ceilings only: it names a fact that takes a \
+                 ceiling out of force, and a [while] floor has no such thing to suppress",
+            ),
             ErrorKind::BadTimeout { value, reason } => {
                 write!(f, "cannot parse \"{value}\": {reason}")
             }
@@ -588,6 +596,9 @@ pub struct BlockSection {
     pub enabled: Option<bool>,
     /// Which clock the timeouts are counted from. Default `human_input`.
     pub clock: Option<String>,
+    /// `[when]` only ([CEIL-11]): the name of one fact. While it is true or indeterminate the
+    /// ceiling is not in force. Refused on `[while]`.
+    pub unless: Option<String>,
     /// Timeout for `screen_off`.
     pub screen_off: Option<TimeoutValue>,
     /// Timeout for `suspend`.
@@ -617,6 +628,9 @@ impl BlockSection {
         }
         if other.clock.is_some() {
             self.clock.clone_from(&other.clock);
+        }
+        if other.unless.is_some() {
+            self.unless.clone_from(&other.unless);
         }
         for slot in [
             (&mut self.screen_off, &other.screen_off),
@@ -864,6 +878,7 @@ fn fallback_screen_off_block() -> Block {
             screen_off: Some(Timeout::After(FALLBACK_SCREEN_OFF)),
             ..Timeouts::default()
         },
+        unless: None,
     }
 }
 
@@ -953,6 +968,24 @@ fn validate(file: &ConfigFile, label: &str) -> Vec<ConfigError> {
                         source: label.to_owned(),
                         location: format!("{path}.clock"),
                         kind: ErrorKind::UnknownClock {
+                            name: raw.to_owned(),
+                        },
+                    });
+                }
+            }
+
+            if let Some(raw) = section.unless.as_deref() {
+                if kind == BlockKind::While {
+                    errors.push(ConfigError {
+                        source: label.to_owned(),
+                        location: format!("{path}.unless"),
+                        kind: ErrorKind::UnlessOnAFloor,
+                    });
+                } else if FactId::from_name(raw).is_none() {
+                    errors.push(ConfigError {
+                        source: label.to_owned(),
+                        location: format!("{path}.unless"),
+                        kind: ErrorKind::UnknownFact {
                             name: raw.to_owned(),
                         },
                     });
@@ -1075,6 +1108,28 @@ fn build_block(
         })?,
     };
 
+    // [CEIL-11] Refused on a floor and on an unknown name by validate(), so by the time a
+    // block is built the only legal value is a known fact on a `[when]` block.
+    let unless = match section.unless.as_deref() {
+        None => None,
+        Some(raw) if kind == BlockKind::When => {
+            Some(FactId::from_name(raw).ok_or_else(|| ConfigError {
+                source: label.to_owned(),
+                location: format!("{path}.unless"),
+                kind: ErrorKind::UnknownFact {
+                    name: raw.to_owned(),
+                },
+            })?)
+        }
+        Some(_) => {
+            return Err(ConfigError {
+                source: label.to_owned(),
+                location: format!("{path}.unless"),
+                kind: ErrorKind::UnlessOnAFloor,
+            });
+        }
+    };
+
     let mut timeouts = Timeouts::default();
     for (key, raw) in section.timeout_keys() {
         let Some(raw) = raw else { continue };
@@ -1107,14 +1162,28 @@ fn build_block(
         // naming its file. There is one ceiling class and it is absolute: this is the only
         // construct in the system that can act against a floor, so it is never allowed to
         // be acquired quietly.
+        //
+        // A ceiling that says `unless` is still announced, with the one exception it
+        // carries: it is still the only construct that can act against a floor, and the
+        // exception is part of what an operator is confirming.
+        let exception = match unless {
+            Some(fact) => format!(
+                " Exception: while `{}` is true or indeterminate this ceiling is not in \
+                 force and overrides nothing.",
+                fact.name()
+            ),
+            None => String::new(),
+        };
         warnings.push(Warning {
             source: label.to_owned(),
             location: path.clone(),
-            message: "[when] blocks are ceilings: they force an action by their deadline and \
-                      override every floor, including `never`, the human_active floor, the \
-                      doubt floor of an unreadable detector and the configuration-fault \
-                      floor. Confirm this is intended."
-                .to_owned(),
+            message: format!(
+                "[when] blocks are ceilings: they force an action by their deadline and \
+                 override every floor, including `never`, the human_active floor, the \
+                 doubt floor of an unreadable detector and the configuration-fault \
+                 floor, with no exception unless the block names one in `unless`. \
+                 Confirm this is intended.{exception}"
+            ),
         });
     }
 
@@ -1123,6 +1192,7 @@ fn build_block(
         clock,
         enabled,
         timeouts,
+        unless,
     })
 }
 
@@ -1544,6 +1614,116 @@ mod tests {
         assert_eq!(warning.source, "v");
         assert!(warning.message.contains("human_active"), "{warning}");
         assert!(warning.message.contains("doubt floor"), "{warning}");
+    }
+
+    /// [CEIL-11]. `unless` loads on a `[when]` block, names a fact, and is carried into the
+    /// policy; the ceiling's announcement still happens and names the exception.
+    #[test]
+    fn unless_loads_on_a_ceiling_and_the_announcement_names_it() {
+        let loaded = load_clean(&[source(
+            "v",
+            "[when.steam_game_running]\nclock = \"human_input\"\nsuspend = \"30m\"\nunless = \"lease_held\"\n",
+        )]);
+        let block = loaded
+            .policy
+            .block(BlockId::new(
+                BlockKind::When,
+                Condition::Fact(FactId::SteamGameRunning),
+            ))
+            .expect("present");
+        assert_eq!(block.unless, Some(FactId::LeaseHeld));
+        assert_eq!(
+            block.timeouts.get(idlectl_policy::Action::Suspend),
+            Some(Timeout::After(Duration::from_secs(30 * 60)))
+        );
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|w| w.location == "when.steam_game_running")
+            .expect("a ceiling with an exception is still announced");
+        assert!(warning.message.contains("overrides"), "{warning}");
+        assert!(warning.message.contains("lease_held"), "{warning}");
+    }
+
+    /// A ceiling without `unless` has none, and its announcement carries no exception.
+    #[test]
+    fn a_ceiling_without_unless_has_none() {
+        let loaded = load_clean(&[source("v", "[when.lease_held]\nsuspend = \"1h\"\n")]);
+        let block = loaded
+            .policy
+            .block(BlockId::new(
+                BlockKind::When,
+                Condition::Fact(FactId::LeaseHeld),
+            ))
+            .expect("present");
+        assert_eq!(block.unless, None);
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|w| w.location == "when.lease_held")
+            .expect("announced");
+        assert!(!warning.message.contains("Exception:"), "{warning}");
+    }
+
+    /// Merging is per key, so a drop-in can add the exception to a ceiling a lower layer
+    /// defined without restating its timeouts.
+    #[test]
+    fn a_drop_in_can_add_unless_to_a_ceiling_it_did_not_define() {
+        let loaded = load_clean(&[
+            source("vendor", "[when.steam_game_running]\nsuspend = \"30m\"\n"),
+            source(
+                "local",
+                "[when.steam_game_running]\nunless = \"lease_held\"\n",
+            ),
+        ]);
+        let block = loaded
+            .policy
+            .block(BlockId::new(
+                BlockKind::When,
+                Condition::Fact(FactId::SteamGameRunning),
+            ))
+            .expect("present");
+        assert_eq!(block.unless, Some(FactId::LeaseHeld));
+        assert!(
+            block
+                .timeouts
+                .get(idlectl_policy::Action::Suspend)
+                .is_some()
+        );
+    }
+
+    /// `unless` on a floor is a fault, with the key path in it: accepting it and ignoring it
+    /// would be a policy the operator believes is in force and is not ([CFG-19]).
+    #[test]
+    fn unless_on_a_floor_is_a_fault_naming_the_key() {
+        let (_, faults) = load(&[source(
+            "v",
+            "[while.always]\nsuspend = \"30m\"\nunless = \"lease_held\"\n",
+        )]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].location, "while.always.unless");
+        assert!(matches!(faults[0].kind, ErrorKind::UnlessOnAFloor));
+    }
+
+    #[test]
+    fn unless_must_name_a_fact() {
+        let (_, faults) = load(&[source(
+            "v",
+            "[when.always]\nscreen_off = \"45m\"\nunless = \"lease_held_typo\"\n",
+        )]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!(faults[0].location, "when.always.unless");
+        assert!(
+            faults[0].to_string().contains("lease_held_typo"),
+            "{}",
+            faults[0]
+        );
+        // `always` is a condition, not a fact, and is not an exception to anything.
+        let (_, faults) = load(&[source(
+            "v",
+            "[when.media_playing]\nsuspend = \"4h\"\nunless = \"always\"\n",
+        )]);
+        assert_eq!(faults.len(), 1, "{faults:?}");
     }
 
     /// [CFG-12]. `[facts.<name>] enabled = false` is the auditable escape hatch from a

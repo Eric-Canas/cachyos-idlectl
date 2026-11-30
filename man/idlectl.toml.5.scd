@@ -297,10 +297,19 @@ Keys:
 	A timeout for that action. Omit a key to say nothing about that action; see
 	*SILENCE IS NOT never*.
 
+*unless* = _fact_
+	*[when]* blocks only. The name of one fact. While that fact is *true* or
+	*indeterminate*, the ceiling is not in force: it contributes nothing to any
+	action, as if its own condition were false. While the fact is *false* or
+	*unavailable* the block is exactly what it would be without the key. Doubt
+	suppresses because doubt may prevent an action and must never cause one. See
+	*A CEILING THAT SAYS unless*. On a *[while]* block it is a fatal configuration
+	error, and so is a name that is not a fact.
+
 There are no other keys. In particular there is no per-block flag that makes a
-ceiling weaker or a floor collapsible: a *[when]* block is always absolute, and what
-*idlectl rest --now* satisfies is fixed by condition name and cannot be enlarged from
-a configuration file.
+ceiling weaker or a floor collapsible: a *[when]* block is always absolute whenever
+it is in force, and what *idlectl rest --now* satisfies is fixed by condition name
+and cannot be enlarged from a configuration file.
 
 ## [while] BLOCKS
 
@@ -325,6 +334,26 @@ block in the effective configuration:
 
 A ceiling that silently did nothing and reported success would be worse than no
 ceiling at all.
+
+## A CEILING THAT SAYS unless
+
+A ceiling written for one situation can also fire in one its author never meant. A game
+nobody has touched for half an hour is abandoned, and suspending it is the point of
+the block; the same block also suspends a machine that is running a job under a lease.
+*unless* names the one fact that takes the ceiling out of force:
+
+```
+[when.steam_game_running]
+```
+	suspend = "30m"
+	unless = "lease_held"
+
+Everything else about the block is unchanged. When the fact is false or unavailable
+the ceiling is absolute, as always; when it is true or indeterminate the ceiling
+contributes nothing, and *idlectl explain* prints it as suppressed, naming the fact.
+The load-time warning and the *doctor* hazard line name the exception too. A ceiling
+that is not in force is not a floor: it cannot keep a machine awake by itself, only
+stop being a reason for it to sleep.
 
 *idlectl rest --force* installs one for a single action, due immediately, for the
 lifetime of that one request; writing one into a configuration file makes it
@@ -407,8 +436,11 @@ reject.
 
 *steam_game_running*
 	A Steam application is running -- not merely the Steam client. Detected from
-	the launcher wrapper signature, verified against a real installation, or from a
-	microcompositor game session. *unavailable* where Steam is not installed.
+	the launcher wrapper, verified against a real installation, or from a
+	microcompositor game session. The wrapper is a process whose *argv[0]* is named
+	*reaper* and whose arguments contain *SteamLaunch* immediately followed by an
+	*AppId=* argument; a program that merely mentions those words, such as *pgrep -f*
+	or *grep*, is not it. *unavailable* where Steam is not installed.
 
 *steam_downloading*
 	Steam is downloading or verifying content: something under the staging tree has

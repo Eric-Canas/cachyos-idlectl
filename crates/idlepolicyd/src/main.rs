@@ -341,6 +341,9 @@ fn print_policy(loaded: &idlectl_config::Loaded) {
     for block in &loaded.policy.blocks {
         let status = if block.enabled { "" } else { " (disabled)" };
         println!("  [{}] clock={}{}", block.id, block.clock, status);
+        if let Some(fact) = block.unless {
+            println!("      unless      {fact}");
+        }
         for action in idlectl_policy::Action::ALL {
             if let Some(timeout) = block.timeouts.get(action) {
                 println!(

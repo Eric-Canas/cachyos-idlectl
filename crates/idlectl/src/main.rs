@@ -909,6 +909,9 @@ fn check_config(files: Vec<PathBuf>, json: bool) -> Result<std::process::ExitCod
     for block in &loaded.policy.blocks {
         let status = if block.enabled { "" } else { "  (disabled)" };
         outln!("[{}]  clock = {}{}", block.id, block.clock, status);
+        if let Some(fact) = block.unless {
+            outln!("    unless      {fact}");
+        }
         for action in idlectl_policy::Action::ALL {
             if let Some(timeout) = block.timeouts.get(action) {
                 outln!(
