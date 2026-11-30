@@ -15,6 +15,36 @@ interface `io.github.ericcanas.Idlectl1` are the public API and follow SemVer st
 
 Nothing yet.
 
+## [0.7.1] - 2026-11-30
+
+Two defects from one incident: a machine suspended twice with a job queue running, because a probe
+for a game looked like a game, and because the ceiling that suspends an abandoned game knew nothing
+about leases.
+
+### Fixed
+
+- **`steam_game_running` no longer takes a program that mentions the launch wrapper for the
+  wrapper** ([FACT-20b]). The detector matched the text `SteamLaunch AppId=` anywhere in a process's
+  joined command line, so `pgrep -fc '(^|/)reaper SteamLaunch AppId='` -- a job queue asking whether
+  a game was running -- carried the pattern in its own arguments and registered as a one-second game.
+  A process is now the wrapper only if the basename of its `argv[0]` is `reaper` and a later argument
+  is exactly `SteamLaunch`, immediately followed by one that starts `AppId=`. `pgrep -f`, `grep`,
+  `bash -c "..."` and `env reaper ...` are not the wrapper; `/usr/bin/reaper SteamLaunch AppId=7` is.
+  The pids the GPU facts attribute memory to use the same definition. The argument vector is now
+  read separately from `/proc/<pid>/cmdline` (NUL-split) next to the joined line.
+
+### Added
+
+- **`unless = "<fact>"` on a `[when]` ceiling** ([CEIL-11]). While the named fact is true or
+  indeterminate the ceiling is not in force and contributes nothing to any action; while it is
+  false or unavailable the block is unchanged. `[when.steam_game_running] suspend = "30m",
+  unless = "lease_held"` is the motivating case: an abandoned game still suspends, a machine with a
+  lease held does not. `unless` is refused on a `[while]` block and on a name that is not a fact
+  (a fault of that file, like any other unknown key). A suppressed ceiling is shown by `explain` as
+  suppressed with the fact and its state, the load-time warning and the `doctor` hazard line name
+  the exception, and a ceiling on the `condition` clock restarts from when it comes back into
+  force. No shipped block uses it; existing configurations behave exactly as before.
+
 ## [0.7.0] - 2026-08-16
 
 Four changes, all of them from one incident: a machine that could not power off for **36 h 47 min**
