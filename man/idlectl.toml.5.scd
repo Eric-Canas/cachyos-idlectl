@@ -437,10 +437,13 @@ reject.
 *steam_game_running*
 	A Steam application is running -- not merely the Steam client. Detected from
 	the launcher wrapper, verified against a real installation, or from a
-	microcompositor game session. The wrapper is a process whose *argv[0]* is named
-	*reaper* and whose arguments contain *SteamLaunch* immediately followed by an
-	*AppId=* argument; a program that merely mentions those words, such as *pgrep -f*
-	or *grep*, is not it. *unavailable* where Steam is not installed.
+	microcompositor game session, or from the shader precompiler a title starts
+	with. The wrapper is a process whose *argv[0]* is named *reaper* and whose
+	arguments contain *SteamLaunch* immediately followed by an *AppId=* argument;
+	the microcompositor is a process whose *argv[0]* is named *gamescope*, and the
+	precompiler one whose *argv[0]* is named *fossilize_replay*. A program that
+	merely mentions those words, such as *pgrep -f* or *grep*, is none of them.
+	*unavailable* where Steam is not installed.
 
 *steam_downloading*
 	Steam is downloading or verifying content: something under the staging tree has

@@ -657,8 +657,9 @@ been dead letter. MPRIS `PlaybackStatus` was verified to change in both directio
 #### 5.3.7 `steam_game_running`
 
 **[FACT-19]** TRUE iff a Steam **application** — not merely the Steam client — is running,
-detected either by the launcher wrapper signature or by a microcompositor-based game session.
-UNAVAILABLE if Steam is not installed.
+detected by the launcher wrapper signature, by a microcompositor-based game session, or by the
+shader precompiler a platform runs just before a title starts. Each signature is a property of one
+process's argument vector ([FACT-20b]). UNAVAILABLE if Steam is not installed.
 
 **[FACT-20]** The launcher signature MUST default to the wrapper Steam actually uses, **verified
 against a real installation, not inferred**. The Steam installation root is configurable as
@@ -671,7 +672,16 @@ text that occurs somewhere in a command line. A process is the wrapper iff the b
 argument is exactly `SteamLaunch` and is **immediately followed** by one that begins `AppId=`. A
 process that carries those words as arguments to something else — `pgrep -f`, `grep`, `bash -c
 "..."`, an editor — is not the wrapper and MUST NOT make this fact TRUE. The same definition governs
-the pids the GPU facts attribute memory to ([FACT-28]). *(Measured, 2026-11-30: a job queue's
+the pids the GPU facts attribute memory to ([FACT-28]).
+
+The other two signatures of [FACT-19] are decided the same way, on `argv[0]` and never on a
+substring of the joined command line. A process is the **microcompositor** iff the basename of its
+`argv[0]` is exactly `gamescope`, and the **shader precompiler** iff it is exactly
+`fossilize_replay` (the kernel's 15-byte `comm` holds `fossilize_repla`, so the name is read from
+`argv[0]`). A look-alike name (`gamescope-session-plus`, `fossilize_replay2`) is not either, and a
+program that carries the word as an argument — `pgrep -f gamescope`, `grep fossilize_replay`, `bash
+-c "..."`, an editor — MUST NOT make this fact TRUE. A shell wrapper script named after the
+microcompositor is not it either; the binary it starts is. *(Measured, 2026-11-30: a job queue's
 `pgrep -fc` probe for the wrapper carried the pattern in its own arguments, matched a substring
 test over the joined command line, and registered as a one-second game. The `[when.steam_game_running]`
 ceiling then suspended a machine that nobody had touched for half an hour while jobs were running.
@@ -2231,7 +2241,10 @@ action is due. The same block without `unless` is due in all four cases. A `[whe
 AppId=1551360 -- …` and `/usr/bin/reaper SteamLaunch AppId=7` make `steam_game_running` TRUE.
 `pgrep -fc '(^|/)reaper SteamLaunch AppId='`, `grep 'reaper SteamLaunch AppId=' …`, `bash -c "…
 reaper SteamLaunch AppId=…"`, `env reaper SteamLaunch AppId=1` and a single argument
-`"SteamLaunch AppId=1"` do not. ([FACT-20b])
+`"SteamLaunch AppId=1"` do not. `/usr/bin/gamescope -e -- steam` and `…/fossilize_replay
+--num-threads 4` make it TRUE; `pgrep -f gamescope`, `grep fossilize_replay …`, `bash -c "pgrep -f
+gamescope"`, `env gamescope -e`, `gamescope-session-plus` and `fossilize_replay2` do not. The
+`pids` the GPU facts attribute memory to are the same processes and no others. ([FACT-20b])
 
 ### 14.2 What conformance does not cover
 
@@ -2435,7 +2448,7 @@ for removal, the measurement is the thing to re-run first.
 | [CFG-24] | A release that makes machines sleep sooner than the one before. |
 | [CEIL-3], [CEIL-6]–[CEIL-8] | A second silent owner of power; and a "soft" ceiling that reports success while doing nothing. |
 | [CEIL-11], [TEST-28] | A game ceiling suspending a machine whose jobs held a lease, because the only way to exempt them was to delete the ceiling. |
-| [FACT-20b], [TEST-29] | A one-second "game" made of a probe that searched for one, and the suspend it caused. |
+| [FACT-20b], [TEST-29] | A one-second "game" made of a probe that searched for one, and the suspend it caused; the same hole left open in the other two signatures. |
 | [HUM-1] | A request suspending a machine somebody is typing on. |
 | [OBS-6] | Three separate failures that shared only one property: silence. |
 | [REQ-2], [REQ-3] | A remote relay suspending a running game. |
