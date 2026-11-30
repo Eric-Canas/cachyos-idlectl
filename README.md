@@ -151,7 +151,7 @@ Four commands. All of them take `--json`, and none of them need root.
 
 ```console
 $ idlectl status
-idlepolicyd 0.4.6
+idlepolicyd 0.7.2
 layer      /usr/lib/idlectl/idlectl.toml
 layer      /etc/idlectl/idlectl.toml
 
@@ -328,7 +328,9 @@ hibernate = "0s"
 - **`while` blocks propose floors** and the longest one wins. This is the one you want.
 - **`when` blocks are ceilings** and they defeat every floor, including a human at the keyboard.
   There is exactly one honest use for them — a battery about to die — and `doctor` reports every
-  ceiling you have configured as a standing hazard, whether or not it is true right now.
+  ceiling you have configured as a standing hazard, whether or not it is true right now. The one
+  way to take a ceiling out of force is its own `unless = "<fact>"` key
+  ([docs/configuration.md](docs/configuration.md)).
 - **`clock = "human_input" | "resume" | "condition"`** picks *what the timeout is counted from*.
   Getting this wrong is the classic idle-daemon bug: a 2 h game timeout counted from the last
   keypress suspends a 2 h film.

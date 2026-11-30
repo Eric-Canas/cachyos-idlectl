@@ -593,4 +593,7 @@ poweroff = "never"
 #    [when.lease_held]
 #    clock = "condition"
 #    suspend = "12h"     # no lease may hold this machine awake longer than half a day
+#
+#  A `[when]` block may also carry `unless = "<fact>"`: while that fact is true or
+#  indeterminate the ceiling is not in force. Without the key the block is absolute.
 ####################################################################################
