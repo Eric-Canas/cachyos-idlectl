@@ -12,8 +12,18 @@
 //! # `cmdline` is NUL-separated and can be empty
 //!
 //! Kernel threads have an empty `cmdline`. Joining the arguments with spaces before
-//! matching is what lets a pattern like `SteamLaunch AppId=` — which spans two argv
-//! entries — match at all.
+//! matching is what lets a pattern that spans two argv entries match at all -- see the
+//! next note for what that costs.
+//!
+//! # Matching a joined line finds the matcher, not just the target
+//!
+//! The joined `cmdline` is the right tool for a pattern that spans two argv entries, and the
+//! wrong one for deciding **what a process is**: any program that carries the pattern in its
+//! own arguments -- `pgrep -f`, `grep`, `bash -c "..."` -- matches it too. Measured on
+//! 2026-11-30: a job queue's `pgrep -fc` probe looked like a one-second Steam game, and the
+//! rule that suspends an idle game suspended a machine with jobs running. The argument vector
+//! is therefore kept apart ([`Process::argv`]) so a detector can say *which* process it is
+//! looking at -- `argv[0]` -- and not merely that some text appeared somewhere.
 //!
 //! # Every read here races process exit
 //!
@@ -34,9 +44,38 @@ pub struct Process {
     pub comm: String,
     /// `/proc/<pid>/cmdline`, NUL bytes replaced by spaces.
     pub cmdline: String,
+    /// `/proc/<pid>/cmdline` split on NUL, one entry per argument. Empty for a kernel thread.
+    ///
+    /// Kept next to the joined line because the two answer different questions: the joined
+    /// line finds a pattern that spans arguments, this one says which program is running and
+    /// which of its arguments carried the text.
+    pub argv: Vec<String>,
 }
 
 impl Process {
+    /// Builds a process from an argument vector, deriving the joined line from it.
+    #[must_use]
+    pub fn new(pid: u32, ppid: u32, comm: impl Into<String>, argv: Vec<String>) -> Self {
+        Process {
+            pid,
+            ppid,
+            comm: comm.into(),
+            cmdline: argv.join(" ").trim_end().to_owned(),
+            argv,
+        }
+    }
+
+    /// The basename of `argv[0]` taken from the argument vector itself, so a path with a
+    /// space in it is not cut in half. [`None`] when there is no `argv[0]` or it is empty.
+    #[must_use]
+    pub fn argv0_basename(&self) -> Option<&str> {
+        self.argv
+            .first()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(|argv0| argv0.rsplit('/').next())
+    }
+
     /// The basename of `argv[0]`, which is what a human calls the process.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -68,14 +107,7 @@ pub fn snapshot() -> Vec<Process> {
         };
         let base = entry.path();
 
-        let cmdline = fs::read(base.join("cmdline"))
-            .map(|raw| {
-                String::from_utf8_lossy(&raw)
-                    .replace('\0', " ")
-                    .trim_end()
-                    .to_owned()
-            })
-            .unwrap_or_default();
+        let argv = parse_argv(&fs::read(base.join("cmdline")).unwrap_or_default());
         let comm = fs::read_to_string(base.join("comm"))
             .map(|s| s.trim_end().to_owned())
             .unwrap_or_default();
@@ -84,14 +116,26 @@ pub fn snapshot() -> Vec<Process> {
             .and_then(|stat| parse_ppid(&stat))
             .unwrap_or(0);
 
-        out.push(Process {
-            pid,
-            ppid,
-            comm,
-            cmdline,
-        });
+        out.push(Process::new(pid, ppid, comm, argv));
     }
     out
+}
+
+/// Splits a raw `/proc/<pid>/cmdline` into its arguments.
+///
+/// The kernel terminates **every** argument with a NUL, the last one included, so a plain
+/// split leaves one empty entry at the end that is not an argument. An empty argument in the
+/// middle (`""`) is real and is kept.
+#[must_use]
+fn parse_argv(raw: &[u8]) -> Vec<String> {
+    let mut parts: Vec<String> = raw
+        .split(|b| *b == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if parts.last().is_some_and(String::is_empty) {
+        parts.pop();
+    }
+    parts
 }
 
 /// Extracts the parent pid from `/proc/<pid>/stat`.
@@ -264,18 +308,8 @@ mod tests {
         // is why `descends_from` checks `roots.contains(&pid)` before walking rather than
         // relying on the chain to be free of the starting pid.
         let procs = vec![
-            Process {
-                pid: 1,
-                ppid: 2,
-                comm: "a".into(),
-                cmdline: String::new(),
-            },
-            Process {
-                pid: 2,
-                ppid: 1,
-                comm: "b".into(),
-                cmdline: String::new(),
-            },
+            Process::new(1, 2, "a", Vec::new()),
+            Process::new(2, 1, "b", Vec::new()),
         ];
         let chain = ancestry(&procs, 1);
         assert_eq!(chain, vec![2, 1]);
@@ -289,12 +323,7 @@ mod tests {
     fn ancestry_terminates_on_a_self_parent() {
         // pid 1's parent is 0, which is the normal terminator. A process whose parent is
         // itself is not normal and has been seen in crash dumps; it must not spin.
-        let procs = vec![Process {
-            pid: 5,
-            ppid: 5,
-            comm: "x".into(),
-            cmdline: String::new(),
-        }];
+        let procs = vec![Process::new(5, 5, "x", Vec::new())];
         assert_eq!(ancestry(&procs, 5), vec![5]);
     }
 
@@ -302,41 +331,57 @@ mod tests {
     fn name_prefers_argv0_over_truncated_comm() {
         // The measured case: the kernel reports `fossilize_repla` and the real name is
         // one character longer.
-        let p = Process {
-            pid: 1,
-            ppid: 0,
-            comm: "fossilize_repla".into(),
-            cmdline: "/usr/bin/fossilize_replay --num-threads 4".into(),
-        };
+        let p = Process::new(
+            1,
+            0,
+            "fossilize_repla",
+            vec![
+                "/usr/bin/fossilize_replay".into(),
+                "--num-threads".into(),
+                "4".into(),
+            ],
+        );
         assert_eq!(p.name(), "fossilize_replay");
     }
 
     #[test]
     fn name_falls_back_to_comm_for_a_kernel_thread() {
-        let p = Process {
-            pid: 2,
-            ppid: 0,
-            comm: "kthreadd".into(),
-            cmdline: String::new(),
-        };
+        let p = Process::new(2, 0, "kthreadd", Vec::new());
         assert_eq!(p.name(), "kthreadd");
+    }
+
+    #[test]
+    fn argv_drops_the_terminator_but_keeps_an_empty_argument() {
+        // The kernel ends every argument with a NUL, the last included. The empty entry
+        // that leaves behind is not an argument; an empty one in the middle is.
+        assert_eq!(
+            parse_argv(b"/bin/a\0b\0\0c\0"),
+            vec!["/bin/a", "b", "", "c"]
+        );
+        assert_eq!(parse_argv(b""), Vec::<String>::new());
+        // A process that rewrote its title and left no terminator is still one argument.
+        assert_eq!(parse_argv(b"worker: idle"), vec!["worker: idle"]);
+    }
+
+    #[test]
+    fn argv0_basename_reads_the_vector_and_not_the_joined_line() {
+        let spaced = Process::new(1, 0, "x", vec!["/opt/my games/reaper".into(), "a".into()]);
+        assert_eq!(spaced.argv0_basename(), Some("reaper"));
+        assert_eq!(
+            Process::new(2, 0, "kthreadd", Vec::new()).argv0_basename(),
+            None
+        );
+        assert_eq!(
+            Process::new(3, 0, "x", vec![String::new()]).argv0_basename(),
+            None
+        );
     }
 
     #[test]
     fn descends_from_includes_the_root_itself() {
         let procs = vec![
-            Process {
-                pid: 10,
-                ppid: 1,
-                comm: "game".into(),
-                cmdline: String::new(),
-            },
-            Process {
-                pid: 11,
-                ppid: 10,
-                comm: "child".into(),
-                cmdline: String::new(),
-            },
+            Process::new(10, 1, "game", Vec::new()),
+            Process::new(11, 10, "child", Vec::new()),
         ];
         assert!(descends_from(&procs, 10, &[10]));
         assert!(descends_from(&procs, 11, &[10]));

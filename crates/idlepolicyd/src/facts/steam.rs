@@ -15,13 +15,60 @@ use crate::proc;
 /// Where Steam keeps itself, relative to a user's home.
 const DEFAULT_ROOT_SUFFIX: &str = ".local/share/Steam";
 
-/// The wrapper Steam puts in front of every title it launches.
+/// The wrapper Steam puts in front of every title it launches: a process whose `argv[0]`
+/// is named `reaper`, followed by the two arguments `SteamLaunch` and `AppId=<n>`.
 ///
-/// **Measured against a real launch, not inferred** ([FACT-20]). It spans two argv
-/// entries, which is why [`proc`] joins the command line before matching. Guessing at
-/// this pattern produces a detector that has never once been true and says nothing about
-/// it.
-const LAUNCH_SIGNATURE: &str = "SteamLaunch AppId=";
+/// **Measured against a real launch, not inferred** ([FACT-20]), and matched on the argument
+/// vector, not on the joined command line. The joined line was the first version of this
+/// detector and it could not tell the wrapper from a program that merely *mentions* it:
+/// on 2026-11-30 a job queue's `pgrep -fc '(^|/)reaper SteamLaunch AppId='` probe carried the
+/// pattern in its own arguments, registered as a one-second "game", and the rule that
+/// suspends an idle game suspended a machine with jobs running. `grep`, `bash -c "..."` and
+/// an editor with the pattern open would have done the same.
+///
+/// So the question asked is "is this process the wrapper?" -- `argv[0]` -- and not "does this
+/// text occur somewhere in a command line?". Guessing at the pattern produces a detector
+/// that has never once been true and says nothing about it; matching too loosely produces
+/// one that is true whenever somebody looks for it.
+const LAUNCH_WRAPPER: &str = "reaper";
+
+/// The first of the two arguments after the wrapper's name.
+const LAUNCH_MARKER: &str = "SteamLaunch";
+
+/// The start of the second: `AppId=` followed by the application's number.
+const LAUNCH_APP_ID: &str = "AppId=";
+
+/// Whether this process is Steam's launch wrapper.
+///
+/// `argv[0]` must be named `reaper` (any directory in front of it counts, `/usr/bin/reaper`
+/// included), and some later argument must be exactly `SteamLaunch` and be **followed
+/// immediately** by one that starts with `AppId=`. A process that carries the same words as
+/// arguments to something else -- `pgrep -f`, `grep`, `bash -c` -- is not the wrapper.
+#[must_use]
+fn is_launch(process: &proc::Process) -> bool {
+    if process.argv0_basename() != Some(LAUNCH_WRAPPER) {
+        return false;
+    }
+    process.argv.get(1..).is_some_and(|args| {
+        args.windows(2)
+            .any(|pair| pair[0] == LAUNCH_MARKER && pair[1].starts_with(LAUNCH_APP_ID))
+    })
+}
+
+/// Every process the three signatures of [FACT-19] match, labelled for the evidence line.
+fn signatures(procs: &[proc::Process]) -> [(&'static str, Vec<&proc::Process>); 3] {
+    [
+        ("a game", procs.iter().filter(|p| is_launch(p)).collect()),
+        (
+            "the microcompositor",
+            proc::matching(procs, MICROCOMPOSITOR),
+        ),
+        (
+            "shader precompilation",
+            proc::matching(procs, SHADER_PRECOMPILE),
+        ),
+    ]
+}
 
 /// The shader precompiler, matched on the command line rather than by name.
 ///
@@ -82,12 +129,7 @@ pub fn game_running(ctx: &Context<'_>) -> Reading {
     }
 
     let mut evidence = Vec::new();
-    for (label, needle) in [
-        ("a game", LAUNCH_SIGNATURE),
-        ("the microcompositor", MICROCOMPOSITOR),
-        ("shader precompilation", SHADER_PRECOMPILE),
-    ] {
-        let hits = proc::matching(&procs, needle);
+    for (label, hits) in signatures(&procs) {
         if let Some(first) = hits.first() {
             evidence.push(format!(
                 "{label} ({} process(es), pid {})",
@@ -111,8 +153,8 @@ pub fn game_running(ctx: &Context<'_>) -> Reading {
 #[must_use]
 pub fn game_pids(procs: &[proc::Process]) -> Vec<u32> {
     let mut pids = Vec::new();
-    for needle in [LAUNCH_SIGNATURE, MICROCOMPOSITOR, SHADER_PRECOMPILE] {
-        pids.extend(proc::matching(procs, needle).iter().map(|p| p.pid));
+    for (_, hits) in signatures(procs) {
+        pids.extend(hits.iter().map(|p| p.pid));
     }
     pids
 }
@@ -286,14 +328,222 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The three signatures must stay matchable against a joined command line. A refactor
-    /// that split on argv boundaries would break the launch signature silently, which is
-    /// the failure [FACT-20] was written about.
+    /// Builds a process from the words of its command line, the way `/proc` splits it.
+    fn running(words: &[&str]) -> proc::Process {
+        proc::Process::new(100, 1, "x", words.iter().map(|w| (*w).to_owned()).collect())
+    }
+
+    /// The measured shape of a real launch: the wrapper, its two marker arguments, then the
+    /// game's own command after `--`. A refactor that stopped seeing this would make the
+    /// detector silently never true, which is the failure [FACT-20] was written about.
     #[test]
-    fn the_launch_signature_spans_two_argv_entries() {
-        assert!(LAUNCH_SIGNATURE.contains(' '));
-        let joined = "/usr/bin/reaper SteamLaunch AppId=1551360 -- /usr/bin/proton run";
-        assert!(joined.contains(LAUNCH_SIGNATURE));
+    fn a_real_launch_wrapper_counts() {
+        assert!(is_launch(&running(&[
+            "/home/u/.local/share/Steam/ubuntu12_32/reaper",
+            "SteamLaunch",
+            "AppId=1551360",
+            "--",
+            "/usr/bin/proton",
+            "run",
+            "game.exe",
+        ])));
+    }
+
+    #[test]
+    fn any_directory_in_front_of_reaper_counts() {
+        assert!(is_launch(&running(&[
+            "/usr/bin/reaper",
+            "SteamLaunch",
+            "AppId=7"
+        ])));
+        assert!(is_launch(&running(&["reaper", "SteamLaunch", "AppId=7"])));
+    }
+
+    /// The 2026-11-30 incident, verbatim: a probe that carries the pattern as an argument.
+    #[test]
+    fn a_pgrep_probe_for_the_wrapper_is_not_the_wrapper() {
+        assert!(!is_launch(&running(&[
+            "pgrep",
+            "-fc",
+            "(^|/)reaper SteamLaunch AppId=",
+        ])));
+        // The same probe with the arguments split the way the wrapper's own are.
+        assert!(!is_launch(&running(&[
+            "pgrep",
+            "-f",
+            "reaper",
+            "SteamLaunch",
+            "AppId=1",
+        ])));
+    }
+
+    #[test]
+    fn a_grep_for_the_wrapper_is_not_the_wrapper() {
+        assert!(!is_launch(&running(&[
+            "grep",
+            "reaper SteamLaunch AppId=",
+            "/proc/1/cmdline",
+        ])));
+        assert!(!is_launch(&running(&["grep", "SteamLaunch", "AppId=1"])));
+    }
+
+    #[test]
+    fn a_shell_that_mentions_the_wrapper_is_not_the_wrapper() {
+        assert!(!is_launch(&running(&[
+            "bash",
+            "-c",
+            "pgrep -fc 'reaper SteamLaunch AppId=' | wc -l",
+        ])));
+        assert!(!is_launch(&running(&[
+            "/bin/bash",
+            "-c",
+            "exec reaper SteamLaunch AppId=1",
+        ])));
+    }
+
+    #[test]
+    fn the_wrapper_must_be_argv0_and_not_a_later_argument() {
+        // `env` and `strace` run the wrapper as a child; the child is the process that
+        // counts, and it has its own entry in `/proc`.
+        assert!(!is_launch(&running(&[
+            "env",
+            "FOO=1",
+            "reaper",
+            "SteamLaunch",
+            "AppId=1",
+        ])));
+        // A look-alike name is not the name.
+        assert!(!is_launch(&running(&["reaper2", "SteamLaunch", "AppId=1"])));
+        assert!(!is_launch(&running(&[
+            "notreaper",
+            "SteamLaunch",
+            "AppId=1"
+        ])));
+    }
+
+    #[test]
+    fn the_two_markers_must_be_separate_and_adjacent_arguments() {
+        // One argument holding both words is how a shell hands over a quoted string, not
+        // how the wrapper is started.
+        assert!(!is_launch(&running(&["reaper", "SteamLaunch AppId=1"])));
+        assert!(!is_launch(&running(&["reaper", "SteamLaunch"])));
+        assert!(!is_launch(&running(&["reaper", "AppId=1", "SteamLaunch"])));
+        assert!(!is_launch(&running(&[
+            "reaper",
+            "SteamLaunch",
+            "--",
+            "AppId=1"
+        ])));
+        assert!(!is_launch(&running(&["reaper", "xSteamLaunch", "AppId=1"])));
+        assert!(!is_launch(&running(&["reaper"])));
+    }
+
+    #[test]
+    fn a_kernel_thread_is_not_a_launch() {
+        assert!(!is_launch(&running(&[])));
+    }
+
+    /// Kills the child on drop, so a failed assertion cannot leave a process behind.
+    struct Reaped(std::process::Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Finds `pid` in a live `/proc` snapshot, waiting for its `exec` to land: between `fork`
+    /// and `exec` a child still carries its parent's command line.
+    fn snapshot_of(pid: u32, wanted: &str) -> proc::Process {
+        for _ in 0..200 {
+            if let Some(found) = proc::snapshot()
+                .into_iter()
+                .find(|p| p.pid == pid && p.cmdline.contains(wanted))
+            {
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pid {pid} never showed {wanted:?} in /proc");
+    }
+
+    /// The incident against the real `/proc`, not a hand-built vector: a live process that
+    /// carries the wrapper's words as arguments, with the joined line proving the old
+    /// substring test would have matched it.
+    #[test]
+    fn a_live_process_that_mentions_the_wrapper_is_not_a_game() {
+        let child = Reaped(
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 30; true", "reaper", "SteamLaunch", "AppId=1"])
+                .spawn()
+                .expect("sh is on every machine this runs on"),
+        );
+        let seen = snapshot_of(child.0.id(), "reaper SteamLaunch AppId=1");
+        assert!(
+            seen.cmdline.contains("reaper SteamLaunch AppId="),
+            "the joined line must carry the pattern, or this test proves nothing: {seen:?}"
+        );
+        assert!(!is_launch(&seen), "{seen:?}");
+        assert!(!game_pids(std::slice::from_ref(&seen)).contains(&seen.pid));
+    }
+
+    /// And the positive, live: a real executable named `reaper`, started with the wrapper's
+    /// two arguments. `yes` is the stand-in because it accepts any arguments and runs until
+    /// killed; what is tested is how `/proc` presents `argv`, not what the program does.
+    #[test]
+    fn a_live_process_named_reaper_with_the_wrapper_arguments_is_a_game() {
+        let dir = std::env::temp_dir().join(format!("idlectl-reaper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = ["/usr/bin/yes", "/bin/yes"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("coreutils `yes` is on every machine this runs on");
+        let reaper = dir.join("reaper");
+        std::fs::copy(source, &reaper).unwrap();
+
+        let child = Reaped(
+            std::process::Command::new(&reaper)
+                .args(["SteamLaunch", "AppId=1551360"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the copied binary must run"),
+        );
+        let seen = snapshot_of(child.0.id(), "SteamLaunch AppId=1551360");
+        let counted = is_launch(&seen);
+        let pids = game_pids(std::slice::from_ref(&seen));
+        drop(child);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(counted, "{seen:?}");
+        assert_eq!(pids, vec![seen.pid]);
+    }
+
+    /// `game_pids` feeds the GPU attribution of [FACT-28], so it must follow the same
+    /// definition of a game: the probe must not become an ancestor to which a service's
+    /// memory is blamed on a game.
+    #[test]
+    fn the_probe_is_not_a_game_pid_and_the_wrapper_is() {
+        let procs = vec![
+            proc::Process::new(
+                10,
+                1,
+                "reaper",
+                vec!["reaper".into(), "SteamLaunch".into(), "AppId=1".into()],
+            ),
+            proc::Process::new(
+                11,
+                1,
+                "pgrep",
+                vec![
+                    "pgrep".into(),
+                    "-f".into(),
+                    "reaper SteamLaunch AppId=".into(),
+                ],
+            ),
+        ];
+        assert_eq!(game_pids(&procs), vec![10]);
     }
 
     /// If this ever fits in `comm`, the note about matching it on the command line stops
