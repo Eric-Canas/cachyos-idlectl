@@ -176,8 +176,9 @@ For each action `a` independently:
                            MAX over the empty set = +∞.
 
     ceiling(a)          =  MIN over deadline(b, a) for every participating, enabled,
-                           currently-TRUE [when] block b, plus the ephemeral ceiling
-                           installed by --force (§9.3).
+                           currently-TRUE [when] block b that its `unless` fact does not
+                           suppress ([CEIL-11]), plus the ephemeral ceiling installed by
+                           --force (§9.3).
                            MIN over the empty set = +∞.
 
     resolved(a)         =  MIN(floor(a), ceiling(a))
@@ -659,11 +660,22 @@ been dead letter. MPRIS `PlaybackStatus` was verified to change in both directio
 detected either by the launcher wrapper signature or by a microcompositor-based game session.
 UNAVAILABLE if Steam is not installed.
 
-**[FACT-20]** The launcher signature MUST default to the wrapper pattern Steam actually uses in its
-command lines, **verified against a real installation, not inferred**. The Steam installation root
-is configurable as `[facts.steam_game_running] steam_root`. *(Measured: the working pattern was
-found by reading a real launch's process command lines. Guessing at it produces a detector that has
-never once been true.)*
+**[FACT-20]** The launcher signature MUST default to the wrapper Steam actually uses, **verified
+against a real installation, not inferred**. The Steam installation root is configurable as
+`[facts.steam_game_running] steam_root`. *(Measured: the working pattern was found by reading a real
+launch's process command lines. Guessing at it produces a detector that has never once been true.)*
+
+**[FACT-20b]** The launcher signature is a property of **one process's argument vector**, not of a
+text that occurs somewhere in a command line. A process is the wrapper iff the basename of its
+`argv[0]` is `reaper` (any directory in front of it, `/usr/bin/reaper` included) and a later
+argument is exactly `SteamLaunch` and is **immediately followed** by one that begins `AppId=`. A
+process that carries those words as arguments to something else — `pgrep -f`, `grep`, `bash -c
+"..."`, an editor — is not the wrapper and MUST NOT make this fact TRUE. The same definition governs
+the pids the GPU facts attribute memory to ([FACT-28]). *(Measured, 2026-11-30: a job queue's
+`pgrep -fc` probe for the wrapper carried the pattern in its own arguments, matched a substring
+test over the joined command line, and registered as a one-second game. The `[when.steam_game_running]`
+ceiling then suspended a machine that nobody had touched for half an hour while jobs were running.
+Mandatory vector: [TEST-29].)*
 
 #### 5.3.8 `steam_downloading`
 
@@ -912,6 +924,28 @@ a configuration error. *(Rationale: such a restriction would make `--force` — 
 `suspend`/`hibernate`/`poweroff` ceiling — inexpressible in the model it is defined by, and it
 would delete §12.6 and the man page's own worked example. The protection against a careless ceiling
 is [CEIL-6]–[CEIL-8], not a prohibition.)*
+
+**[CEIL-11] — `unless`.** A `[when]` block MAY carry `unless = "<fact>"`, the name of exactly one
+fact of §5.3. While that fact is **TRUE or INDETERMINATE** the block is **not in force**: it
+contributes nothing to `ceiling(a)` for any of the four actions, whatever its own condition says,
+and a block on the `condition` clock does not count from an edge that happened while it was
+suppressed. While the fact is FALSE or UNAVAILABLE the block is exactly the block it would be
+without the key. `unless` does not change the formula of §3.2 for any block in force, and so does
+not touch [CEIL-3] or [CEIL-4]: a ceiling in force still defeats every floor, and a ceiling can
+still only pull an action earlier. What `unless` adds is a way to say, in data, *when a ceiling does
+not apply*.
+
+`unless` is valid on `[when]` only: on a `[while]` block it is a configuration error under
+[CFG-16], as is a name that is not a fact ([CFG-19]). It names a fact and not a block, so it adds
+no ordering between blocks ([MODEL-5]). INDETERMINATE suppresses because doubt may prevent an
+action and must never cause one ([FACT-4b]). The suppression MUST be visible: the load-time
+announcement of [CEIL-6] names the `unless` fact, and `explain` prints a suppressed block as
+suppressed, with the fact and its state, rather than as a block that merely contributes nothing.
+
+*(Rationale. [CEIL-4] left exactly one override channel and a ceiling written for one situation —
+"a game nobody has touched for half an hour is abandoned" — also fired in a situation its author
+never meant: a job holding a lease, with the machine suspended under it. The only remedy was to
+drop the ceiling and lose the situation it was for. Mandatory vector: [TEST-28].)*
 
 **[CEIL-9]** Ceilings MUST NOT be used to implement the base schedule. The base schedule is a
 floor (`[while.always]`), because a floor with no request behind it means "the machine may do this
@@ -1380,7 +1414,7 @@ MUST NOT be used to justify constraints on the daemon.
 | `[general]` | `min_idle` only. |
 | `[facts.<name>]` | Per-fact settings. `<name>` MUST be one of the eleven facts of §5.3. |
 | `[while.<condition>]` | A floor. Keys: `enabled`, `clock`, `screen_off`, `suspend`, `hibernate`, `poweroff`. |
-| `[when.<condition>]` | A ceiling. Same key set. |
+| `[when.<condition>]` | A ceiling. The same key set, plus `unless` ([CEIL-11]). |
 
 Nothing else is legal at the top level. In particular v1 has **no** `[rest]` table ([REQ-17]),
 **no** `[facts] min_idle` (it is `[general] min_idle`) and **no** `gpu_min_mem` anywhere (it is the
@@ -1892,6 +1926,20 @@ level at every load ([CEIL-6]). When it fires, the log names it and every floor 
 on it — which is precisely why a ceiling can never be arrived at by accident and can never operate
 quietly.
 
+A ceiling can be told when not to apply ([CEIL-11]):
+
+```toml
+[when.steam_game_running]
+clock = "human_input"
+suspend = "30m"
+unless = "lease_held"
+```
+
+A game nobody has touched for 30 minutes suspends the machine — unless a lease is held, in which
+case the block is not in force at all and `[while.lease_held]` keeps `suspend` at `never`. The
+moment the last lease is released the ceiling is in force again, and because it counts from the last
+human input it is already due.
+
 ### 12.7 A block that says nothing about an action
 
 Configuration:
@@ -2171,6 +2219,20 @@ that is currently vetoed, clearing the veto MUST cause that action on the next e
 request MUST NOT survive being carried out. Human input arriving first MUST drop it instead, and a
 resume MUST NOT. ([REQ-6], [REQ-7], [REQ-8])
 
+**[TEST-28] — `unless` suppresses a ceiling and nothing else.** With `[while.always] suspend =
+"never"` and `[when.steam_game_running] suspend = "30m", unless = "lease_held"` on the
+`human_input` clock, `steam_game_running` TRUE and the last input 31 m ago: with `lease_held`
+TRUE, `resolved(suspend) = +∞` and the action is not due; with `lease_held` INDETERMINATE the same;
+with `lease_held` FALSE or UNAVAILABLE, `resolved(suspend)` is the last input plus 30 m and the
+action is due. The same block without `unless` is due in all four cases. A `[when]` block without
+`unless` is unaffected by the state of any fact it does not name. ([CEIL-11])
+
+**[TEST-29] — a process that mentions the wrapper is not the wrapper.** `reaper SteamLaunch
+AppId=1551360 -- …` and `/usr/bin/reaper SteamLaunch AppId=7` make `steam_game_running` TRUE.
+`pgrep -fc '(^|/)reaper SteamLaunch AppId='`, `grep 'reaper SteamLaunch AppId=' …`, `bash -c "…
+reaper SteamLaunch AppId=…"`, `env reaper SteamLaunch AppId=1` and a single argument
+`"SteamLaunch AppId=1"` do not. ([FACT-20b])
+
 ### 14.2 What conformance does not cover
 
 Detector implementation details, the exact wording of log messages, the CLI's output formatting,
@@ -2372,6 +2434,8 @@ for removal, the measurement is the thing to re-run first.
 | [CFG-19] | A policy the operator believes is in force and is not. |
 | [CFG-24] | A release that makes machines sleep sooner than the one before. |
 | [CEIL-3], [CEIL-6]–[CEIL-8] | A second silent owner of power; and a "soft" ceiling that reports success while doing nothing. |
+| [CEIL-11], [TEST-28] | A game ceiling suspending a machine whose jobs held a lease, because the only way to exempt them was to delete the ceiling. |
+| [FACT-20b], [TEST-29] | A one-second "game" made of a probe that searched for one, and the suspend it caused. |
 | [HUM-1] | A request suspending a machine somebody is typing on. |
 | [OBS-6] | Three separate failures that shared only one property: silence. |
 | [REQ-2], [REQ-3] | A remote relay suspending a running game. |
