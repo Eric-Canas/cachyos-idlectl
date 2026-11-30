@@ -47,8 +47,8 @@ pub struct Process {
     /// `/proc/<pid>/cmdline` split on NUL, one entry per argument. Empty for a kernel thread.
     ///
     /// Kept next to the joined line because the two answer different questions: the joined
-    /// line finds a pattern that spans arguments, this one says which program is running and
-    /// which of its arguments carried the text.
+    /// line is for log lines and evidence, this one says which program is running and which
+    /// of its arguments carried the text. Detectors decide on this one.
     pub argv: Vec<String>,
 }
 

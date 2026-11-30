@@ -106,7 +106,7 @@ one of the designs that was measured not to work.
 | **Timeout** | A duration, or `never`. |
 | **Deadline** | An absolute instant on `CLOCK_BOOTTIME`, possibly `+∞`. |
 | **Floor** | A `[while]` block. It pushes deadlines **later**. Composed with MAX. |
-| **Ceiling** | A `[when]` block. It pulls deadlines **earlier**. Composed with MIN. There is exactly one ceiling class in v1 and every ceiling is absolute (§6). |
+| **Ceiling** | A `[when]` block. It pulls deadlines **earlier**. Composed with MIN. There is exactly one ceiling class in v1 and every ceiling is absolute while in force; only its own `unless` fact takes it out of force ([CEIL-11], §6). |
 | **Resolved instant** | The single instant, per action, at which the action becomes permitted. |
 
 **[MODEL-4]** The four actions are a closed set in v1. An implementation MUST NOT invent
@@ -890,7 +890,8 @@ answers "how long may the machine refuse to do this".
 **[CEIL-2]** A `never` timeout in a `[when]` block yields `+∞`, which is a no-op under MIN. It
 MUST NOT be an error.
 
-**[CEIL-3]** There is **one ceiling class** in v1. Every `[when]` block is absolute. There is no
+**[CEIL-3]** There is **one ceiling class** in v1. Every `[when]` block is absolute while in force
+(only its own `unless` fact takes it out of force, [CEIL-11]). There is no
 `hard` key: `hard` is not part of the configuration format, MUST NOT be accepted by a parser, and
 MUST NOT appear in any block table.
 

@@ -321,16 +321,18 @@ One file, three layers, each overriding the one before it:
 suspend  = "never"
 poweroff = "never"
 
-[when.battery_critical]       # a ceiling: when this becomes true, do this NOW
-hibernate = "0s"
+[when.steam_game_running]     # a ceiling: when this is true, do this by then at the latest
+suspend = "30m"               # a game nobody has touched for half an hour is abandoned...
+unless = "lease_held"         # ...unless a job holds a lease: that is real work
 ```
 
 - **`while` blocks propose floors** and the longest one wins. This is the one you want.
 - **`when` blocks are ceilings** and they defeat every floor, including a human at the keyboard.
-  There is exactly one honest use for them — a battery about to die — and `doctor` reports every
-  ceiling you have configured as a standing hazard, whether or not it is true right now. The one
-  way to take a ceiling out of force is its own `unless = "<fact>"` key
-  ([docs/configuration.md](docs/configuration.md)).
+  The honest use is a hard stop on something that must not hold the machine forever — a forgotten
+  game — and `doctor` reports every ceiling you have configured as a standing hazard, whether or
+  not it is true right now. A ceiling is absolute while it is in force; the one thing that takes it
+  out of force is its own `unless = "<fact>"` key, so a held lease (real work) beats the game
+  ceiling above ([docs/configuration.md](docs/configuration.md)).
 - **`clock = "human_input" | "resume" | "condition"`** picks *what the timeout is counted from*.
   Getting this wrong is the classic idle-daemon bug: a 2 h game timeout counted from the last
   keypress suspends a 2 h film.
