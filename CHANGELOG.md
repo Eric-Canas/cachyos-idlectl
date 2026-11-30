@@ -15,6 +15,23 @@ interface `io.github.ericcanas.Idlectl1` are the public API and follow SemVer st
 
 Nothing yet.
 
+## [0.7.2] - 2026-11-30
+
+The hole 0.7.1 closed for the launch wrapper, closed for the other two Steam signatures.
+
+### Fixed
+
+- **`steam_game_running` no longer takes a program that mentions `gamescope` or `fossilize_replay`
+  for either** ([FACT-20b]). Both were still matched as a substring of the joined command line, so
+  `pgrep -f gamescope` or `grep fossilize_replay` -- a probe, a log search, an editor with the name
+  open -- registered as a game session or a title compiling shaders, with the same consequence 0.7.1
+  fixed for the wrapper. A process is now the microcompositor only if the basename of its `argv[0]` is
+  exactly `gamescope`, and the shader precompiler only if it is exactly `fossilize_replay`.
+  `/usr/bin/gamescope -e -- steam` and `.../ubuntu12_64/fossilize_replay --num-threads 4` still count;
+  look-alike names (`gamescope-session-plus`, `fossilize_replay2`) and programs that carry the word as an
+  argument do not. The pids the GPU facts attribute memory to use the same definitions. The
+  substring helper over the joined line is removed, so no Steam signature can be decided that way.
+
 ## [0.7.1] - 2026-11-30
 
 Two defects from one incident: a machine suspended twice with a job queue running, because a probe
