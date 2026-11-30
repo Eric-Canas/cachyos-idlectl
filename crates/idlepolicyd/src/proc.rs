@@ -7,23 +7,23 @@
 //! `/proc/<pid>/comm` as `fossilize_repla`. Matching on the full name against `comm` finds
 //! nothing, ever, and does so silently. Measured: a name-based match for that process
 //! returned zero hits while sixteen of them were running. Anything longer than fifteen
-//! characters must be matched against `cmdline`.
+//! characters must be matched against `argv[0]` ([`Process::argv0_basename`]).
 //!
 //! # `cmdline` is NUL-separated and can be empty
 //!
-//! Kernel threads have an empty `cmdline`. Joining the arguments with spaces before
-//! matching is what lets a pattern that spans two argv entries match at all -- see the
-//! next note for what that costs.
+//! Kernel threads have an empty `cmdline`. The joined line is kept for log lines and for
+//! evidence; it is not what a detector decides on -- see the next note.
 //!
 //! # Matching a joined line finds the matcher, not just the target
 //!
-//! The joined `cmdline` is the right tool for a pattern that spans two argv entries, and the
-//! wrong one for deciding **what a process is**: any program that carries the pattern in its
-//! own arguments -- `pgrep -f`, `grep`, `bash -c "..."` -- matches it too. Measured on
-//! 2026-11-30: a job queue's `pgrep -fc` probe looked like a one-second Steam game, and the
-//! rule that suspends an idle game suspended a machine with jobs running. The argument vector
-//! is therefore kept apart ([`Process::argv`]) so a detector can say *which* process it is
-//! looking at -- `argv[0]` -- and not merely that some text appeared somewhere.
+//! The joined `cmdline` is the wrong tool for deciding **what a process is**: any program
+//! that carries the pattern in its own arguments -- `pgrep -f`, `grep`, `bash -c "..."` --
+//! matches it too. Measured on 2026-11-30: a job queue's `pgrep -fc` probe looked like a
+//! one-second Steam game, and the rule that suspends an idle game suspended a machine with
+//! jobs running. The argument vector is therefore kept apart ([`Process::argv`]) so a
+//! detector can say *which* process it is looking at -- `argv[0]` -- and not merely that some
+//! text appeared somewhere. Every Steam signature ([FACT-19]) is now decided this way; there
+//! is no substring search over the joined line left to misuse.
 //!
 //! # Every read here races process exit
 //!
@@ -198,15 +198,6 @@ pub fn any_process_named(name: &str) -> bool {
     snapshot()
         .iter()
         .any(|p| p.comm == name || p.name() == name)
-}
-
-/// Every process whose command line contains `needle`.
-#[must_use]
-pub fn matching<'a>(procs: &'a [Process], needle: &str) -> Vec<&'a Process> {
-    procs
-        .iter()
-        .filter(|p| p.cmdline.contains(needle))
-        .collect()
 }
 
 /// Walks parent pids from `pid` upwards, returning the chain excluding `pid` itself.

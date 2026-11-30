@@ -56,21 +56,24 @@ fn is_launch(process: &proc::Process) -> bool {
 }
 
 /// Every process the three signatures of [FACT-19] match, labelled for the evidence line.
+///
+/// All three ask the same question -- "is this process that program?" -- of the same place,
+/// `argv[0]`. None of them looks for text in a joined command line.
 fn signatures(procs: &[proc::Process]) -> [(&'static str, Vec<&proc::Process>); 3] {
     [
         ("a game", procs.iter().filter(|p| is_launch(p)).collect()),
         (
             "the microcompositor",
-            proc::matching(procs, MICROCOMPOSITOR),
+            procs.iter().filter(|p| is_microcompositor(p)).collect(),
         ),
         (
             "shader precompilation",
-            proc::matching(procs, SHADER_PRECOMPILE),
+            procs.iter().filter(|p| is_shader_precompiler(p)).collect(),
         ),
     ]
 }
 
-/// The shader precompiler, matched on the command line rather than by name.
+/// The shader precompiler a platform runs immediately before launching a title.
 ///
 /// Measured 2026-07-27, on a title initialising: sixteen processes of 63–75 MiB each,
 /// about 1000 MiB in total, and **not one of them reaches the 512 MiB per-process GPU
@@ -79,11 +82,33 @@ fn signatures(procs: &[proc::Process]) -> [(&'static str, Vec<&proc::Process>); 
 /// launch, which is exactly the kind of silent loss this project exists to prevent.
 ///
 /// Sixteen characters long, so `comm` holds `fossilize_repla` and a name match finds
-/// nothing. See the module note in [`crate::proc`].
+/// nothing; the name is read from `argv[0]` instead. See the module note in [`crate::proc`].
 const SHADER_PRECOMPILE: &str = "fossilize_replay";
 
 /// The microcompositor a game session runs under, when one is used.
 const MICROCOMPOSITOR: &str = "gamescope";
+
+/// Whether this process is the shader precompiler: the basename of its `argv[0]` is exactly
+/// `fossilize_replay`.
+///
+/// Matched on the argument vector for the reason [`is_launch`] is. The joined command line
+/// was the first version of this detector, and `grep fossilize_replay` or `pgrep -f
+/// fossilize_replay` carry the name in their own arguments: either would have been "a title
+/// initialising" and held a machine awake for as long as the probe ran.
+#[must_use]
+fn is_shader_precompiler(process: &proc::Process) -> bool {
+    process.argv0_basename() == Some(SHADER_PRECOMPILE)
+}
+
+/// Whether this process is the game session's microcompositor: the basename of its
+/// `argv[0]` is exactly `gamescope`.
+///
+/// Exact, so a look-alike (`gamescope-session`, a script named after it) is not it, and so a
+/// program that only carries the word -- `pgrep -f gamescope`, an editor -- is not it either.
+#[must_use]
+fn is_microcompositor(process: &proc::Process) -> bool {
+    process.argv0_basename() == Some(MICROCOMPOSITOR)
+}
 
 /// Resolves the Steam root: the configured value, or a search of the machine's home
 /// directories.
@@ -544,6 +569,174 @@ mod tests {
             ),
         ];
         assert_eq!(game_pids(&procs), vec![10]);
+    }
+
+    #[test]
+    fn a_real_microcompositor_counts() {
+        assert!(is_microcompositor(&running(&[
+            "/usr/bin/gamescope",
+            "-e",
+            "--",
+            "steam",
+            "-gamepadui",
+        ])));
+        assert!(is_microcompositor(&running(&["gamescope"])));
+        // A path with a space in it is one argument, and the basename is still the name.
+        assert!(is_microcompositor(&running(&["/opt/my games/gamescope"])));
+    }
+
+    #[test]
+    fn a_probe_for_the_microcompositor_is_not_the_microcompositor() {
+        assert!(!is_microcompositor(&running(&["pgrep", "-f", "gamescope"])));
+        assert!(!is_microcompositor(&running(&[
+            "pgrep",
+            "-fc",
+            "(^|/)gamescope "
+        ])));
+        assert!(!is_microcompositor(&running(&[
+            "grep",
+            "gamescope",
+            "/proc/1/cmdline"
+        ])));
+        assert!(!is_microcompositor(&running(&[
+            "bash",
+            "-c",
+            "pgrep -f gamescope | wc -l",
+        ])));
+        assert!(!is_microcompositor(&running(&[
+            "vim",
+            "/etc/gamescope.conf"
+        ])));
+        // Running it through `env` or `strace` makes the child the process that counts.
+        assert!(!is_microcompositor(&running(&[
+            "env",
+            "FOO=1",
+            "gamescope",
+            "-e"
+        ])));
+    }
+
+    #[test]
+    fn the_microcompositor_must_be_the_exact_name() {
+        assert!(!is_microcompositor(&running(&["gamescope-session-plus"])));
+        assert!(!is_microcompositor(&running(&["/usr/bin/gamescopereaper"])));
+        assert!(!is_microcompositor(&running(&["xgamescope"])));
+        assert!(!is_microcompositor(&running(&[
+            "/usr/share/gamescope/gamescope.sh"
+        ])));
+        assert!(!is_microcompositor(&running(&[])));
+        assert!(!is_microcompositor(&running(&[""])));
+    }
+
+    #[test]
+    fn a_real_shader_precompiler_counts() {
+        assert!(is_shader_precompiler(&running(&[
+            "/home/u/.local/share/Steam/ubuntu12_64/fossilize_replay",
+            "--master-process",
+            "--num-threads",
+            "4",
+        ])));
+        assert!(is_shader_precompiler(&running(&["fossilize_replay"])));
+    }
+
+    #[test]
+    fn a_probe_for_the_shader_precompiler_is_not_the_shader_precompiler() {
+        assert!(!is_shader_precompiler(&running(&[
+            "grep",
+            "fossilize_replay"
+        ])));
+        assert!(!is_shader_precompiler(&running(&[
+            "pgrep",
+            "-f",
+            "fossilize_replay"
+        ])));
+        assert!(!is_shader_precompiler(&running(&[
+            "pgrep",
+            "-fc",
+            "ubuntu12_64/fossilize_replay",
+        ])));
+        assert!(!is_shader_precompiler(&running(&[
+            "bash",
+            "-c",
+            "pgrep -f fossilize_replay | wc -l",
+        ])));
+        assert!(!is_shader_precompiler(&running(&[
+            "tail",
+            "-f",
+            "/tmp/fossilize_replay.log"
+        ])));
+        assert!(!is_shader_precompiler(&running(&[
+            "env",
+            "fossilize_replay",
+            "--x"
+        ])));
+    }
+
+    #[test]
+    fn the_shader_precompiler_must_be_the_exact_name() {
+        // Fifteen characters is where `comm` is cut; a name that merely starts the same way,
+        // or contains it, is not it.
+        assert!(!is_shader_precompiler(&running(&["fossilize_repla"])));
+        assert!(!is_shader_precompiler(&running(&["fossilize_replay2"])));
+        assert!(!is_shader_precompiler(&running(&["xfossilize_replay"])));
+        assert!(!is_shader_precompiler(&running(&[
+            "fossilize_replay_helper",
+            "--x"
+        ])));
+        assert!(!is_shader_precompiler(&running(&[])));
+    }
+
+    /// The labelled evidence and the game pids come from the same three definitions, so a
+    /// probe for any signature is absent from both while the real process is present in both.
+    #[test]
+    fn probes_are_in_no_signature_and_the_real_processes_are() {
+        let procs = vec![
+            proc::Process::new(
+                20,
+                1,
+                "gamescope-wl",
+                vec!["/usr/bin/gamescope".into(), "-e".into()],
+            ),
+            proc::Process::new(
+                21,
+                1,
+                "fossilize_repla",
+                vec![
+                    "/x/fossilize_replay".into(),
+                    "--num-threads".into(),
+                    "4".into(),
+                ],
+            ),
+            proc::Process::new(
+                22,
+                1,
+                "pgrep",
+                vec!["pgrep".into(), "-f".into(), "gamescope".into()],
+            ),
+            proc::Process::new(
+                23,
+                1,
+                "grep",
+                vec![
+                    "grep".into(),
+                    "fossilize_replay".into(),
+                    "/proc/1/cmdline".into(),
+                ],
+            ),
+        ];
+        assert_eq!(game_pids(&procs), vec![20, 21]);
+        let hits: Vec<(&str, Vec<u32>)> = signatures(&procs)
+            .into_iter()
+            .map(|(label, found)| (label, found.iter().map(|p| p.pid).collect()))
+            .collect();
+        assert_eq!(
+            hits,
+            vec![
+                ("a game", vec![]),
+                ("the microcompositor", vec![20]),
+                ("shader precompilation", vec![21]),
+            ]
+        );
     }
 
     /// If this ever fits in `comm`, the note about matching it on the command line stops
